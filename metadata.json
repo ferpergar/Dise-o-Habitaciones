@@ -1,0 +1,6 @@
+{
+  "name": "Nordik Studio AR",
+  "description": "Estudio escandinavo de diseño de interiores y realidad aumentada listo para Docker, GHCR y Ugreen NAS DXP4800.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

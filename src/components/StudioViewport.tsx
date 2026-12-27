@@ -1,0 +1,1321 @@
+import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import type {
+  ArchitecturalElement,
+  CameraPreset,
+  FurnitureItem,
+  RoomConfig,
+  WallFrameItem,
+  WallId,
+} from "../types/studio";
+import {
+  buildArchitectureGroup,
+  buildFurnitureGroup,
+  buildWallFrameGroup,
+} from "../three/proceduralModels";
+import { createOakFloorTexture } from "../three/proceduralTextures";
+import {
+  clampPointToPolygonCm,
+  computePolygonBoundsCm,
+  getRoomFloorPolygonCm,
+  getRoomWallSegments,
+  getWallMountAnchor,
+  type WallMountAnchor,
+} from "../utils/roomGeometry";
+
+const CM_TO_M = 0.01;
+
+export type SelectableEntity = {
+  type: "furniture" | "frame" | "architecture";
+  id: string;
+};
+
+interface StudioViewportProps {
+  room: RoomConfig;
+  furniture: FurnitureItem[];
+  frames: WallFrameItem[];
+  architecture: ArchitecturalElement[];
+  selectedEntity: SelectableEntity | null;
+  onSelectEntity: (entity: SelectableEntity | null) => void;
+  onMoveFurniture: (id: string, xCm: number, zCm: number) => void;
+  onMoveFrame: (id: string, offsetXCm: number, centerYCm: number) => void;
+  onMoveArchitecture: (
+    id: string,
+    patch: { xCm?: number; zCm?: number; offsetXCm?: number; centerYCm?: number },
+  ) => void;
+  cameraPreset: CameraPreset;
+  activeWall: WallId;
+  arMode: boolean;
+}
+
+type WallCutawayEntry = {
+  fullGroup: THREE.Group;
+  cutawayGroup: THREE.Group;
+  centerX: number;
+  centerZ: number;
+  outwardX: number;
+  outwardZ: number;
+  wallId: WallId;
+};
+
+function isObjectTreeVisible(obj: THREE.Object3D): boolean {
+  let curr: THREE.Object3D | null = obj;
+  while (curr) {
+    if (!curr.visible) return false;
+    curr = curr.parent;
+  }
+  return true;
+}
+
+function disposeObjectTree(root: THREE.Object3D) {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry) {
+      geometries.add(mesh.geometry);
+    }
+    if (mesh.material) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        materials.add(mat);
+        const std = mat as THREE.MeshStandardMaterial;
+        if (std.map) textures.add(std.map);
+      }
+    }
+  });
+
+  textures.forEach((tex) => tex.dispose());
+  materials.forEach((mat) => mat.dispose());
+  geometries.forEach((geo) => geo.dispose());
+}
+
+function detectSoftwareGl(): boolean {
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) return true;
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export function StudioViewport({
+  room,
+  furniture,
+  frames,
+  architecture,
+  selectedEntity,
+  onSelectEntity,
+  onMoveFurniture,
+  onMoveFrame,
+  onMoveArchitecture,
+  cameraPreset,
+  activeWall,
+  arMode,
+}: StudioViewportProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const onSelectRef = useRef(onSelectEntity);
+  onSelectRef.current = onSelectEntity;
+  const onMoveFurnitureRef = useRef(onMoveFurniture);
+  onMoveFurnitureRef.current = onMoveFurniture;
+  const onMoveFrameRef = useRef(onMoveFrame);
+  onMoveFrameRef.current = onMoveFrame;
+  const onMoveArchitectureRef = useRef(onMoveArchitecture);
+  onMoveArchitectureRef.current = onMoveArchitecture;
+  const roomRef = useRef(room);
+  roomRef.current = room;
+  const framesRef = useRef(frames);
+  framesRef.current = frames;
+  const architectureRef = useRef(architecture);
+  architectureRef.current = architecture;
+  const arModeRef = useRef(arMode);
+  arModeRef.current = arMode;
+  const wallCutawayRef = useRef<{
+    entries: WallCutawayEntry[];
+    roomHeightM: number;
+    centerX: number;
+    centerZ: number;
+    maxSpanM: number;
+  }>({
+    entries: [],
+    roomHeightM: 2.65,
+    centerX: 0,
+    centerZ: 0,
+    maxSpanM: 4.6,
+  });
+
+  const [webglError, setWebglError] = useState<string | null>(null);
+
+  const sceneRefs = useRef<{
+    scene: THREE.Scene;
+    camera: THREE.PerspectiveCamera;
+    renderer: THREE.WebGLRenderer;
+    controls: OrbitControls;
+    roomGroup: THREE.Group;
+    entitiesGroup: THREE.Group;
+    hemiLight: THREE.HemisphereLight;
+    keyLight: THREE.DirectionalLight;
+    fillLight: THREE.DirectionalLight;
+    isSoftwareGl: boolean;
+    maxAnisotropy: number;
+    requestRender: () => void;
+    setCameraGoal: (pos: THREE.Vector3, target: THREE.Vector3) => void;
+  } | null>(null);
+
+  // Initialize WebGL scene once
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = detectSoftwareGl();
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        alpha: true,
+        powerPreference: "high-performance",
+      });
+    } catch {
+      setWebglError("WebGL no está disponible en este navegador.");
+      return;
+    }
+
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.setPixelRatio(
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2),
+    );
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xefede8);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+    pmrem.dispose();
+
+    const camera = new THREE.PerspectiveCamera(
+      45,
+      (container.clientWidth || 1280) / (container.clientHeight || 720),
+      0.1,
+      40,
+    );
+    camera.position.set(1.65, 2.25, 3.85);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.08;
+    controls.minDistance = 1.1;
+    controls.maxDistance = 10.5;
+    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    controls.target.set(0, 1.1, -0.4);
+    controls.update();
+
+    // Warm/cool studio lighting rig
+    const hemiLight = new THREE.HemisphereLight(0xeaf0f6, 0xd8cbb8, 0.92);
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(0xfff4e4, 1.55);
+    keyLight.position.set(3.8, 5.2, 4.2);
+    keyLight.castShadow = !isSoftwareGl;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.left = -4;
+    keyLight.shadow.camera.right = 4;
+    keyLight.shadow.camera.top = 4;
+    keyLight.shadow.camera.bottom = -4;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02;
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0xdfe8f2, 0.48);
+    fillLight.position.set(-4.0, 2.6, 2.2);
+    scene.add(fillLight);
+
+    const roomGroup = new THREE.Group();
+    const entitiesGroup = new THREE.Group();
+    scene.add(roomGroup);
+    scene.add(entitiesGroup);
+
+    // Smooth camera preset transition state
+    let goalPos: THREE.Vector3 | null = null;
+    let goalTarget: THREE.Vector3 | null = null;
+    let lastTime = performance.now();
+
+    let frameId = 0;
+    let renderBusy = false;
+    let renderDirty = false;
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (!gl || typeof gl.fenceSync !== "function") {
+        frameId = window.setTimeout(cb, 80);
+        return;
+      }
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    };
+
+    const visibleWalls = new Set<WallId>();
+
+    const updateWallVisibility = () => {
+      const { entries, roomHeightM, centerX, centerZ, maxSpanM } =
+        wallCutawayRef.current;
+
+      if (arModeRef.current || entries.length === 0) {
+        for (let i = 0; i < entitiesGroup.children.length; i++) {
+          entitiesGroup.children[i].visible = true;
+        }
+        return;
+      }
+
+      const isSolidMode = roomRef.current.wallVisibilityMode === "solid";
+      const camHorizDist = Math.hypot(
+        camera.position.x - centerX,
+        camera.position.z - centerZ,
+      );
+      const isTopView =
+        camera.position.y > roomHeightM * 1.45 &&
+        camHorizDist < maxSpanM * 0.65;
+
+      if (isSolidMode || isTopView) {
+        for (let i = 0; i < entries.length; i++) {
+          entries[i].fullGroup.visible = true;
+          entries[i].cutawayGroup.visible = false;
+        }
+        for (let i = 0; i < entitiesGroup.children.length; i++) {
+          entitiesGroup.children[i].visible = true;
+        }
+        return;
+      }
+
+      visibleWalls.clear();
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const dot =
+          (camera.position.x - entry.centerX) * entry.outwardX +
+          (camera.position.z - entry.centerZ) * entry.outwardZ;
+        const hideWall = dot > 0.12;
+        entry.fullGroup.visible = !hideWall;
+        entry.cutawayGroup.visible = hideWall;
+        if (!hideWall) {
+          visibleWalls.add(entry.wallId);
+        }
+      }
+
+      for (let i = 0; i < entitiesGroup.children.length; i++) {
+        const child = entitiesGroup.children[i];
+        const mountedWall = child.userData?.mountedWall as WallId | undefined;
+        child.visible = mountedWall ? visibleWalls.has(mountedWall) : true;
+      }
+    };
+
+    const requestRender = () => {
+      if (renderBusy) {
+        renderDirty = true;
+        return;
+      }
+      renderBusy = true;
+      frameId = requestAnimationFrame(() => {
+        renderDirty = false;
+        const now = performance.now();
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+
+        let needsMoreFrames = false;
+
+        if (goalPos && goalTarget) {
+          if (isSoftwareGl) {
+            camera.position.copy(goalPos);
+            controls.target.copy(goalTarget);
+            goalPos = null;
+            goalTarget = null;
+          } else {
+            const lambda = 7.5;
+            camera.position.x = THREE.MathUtils.damp(
+              camera.position.x,
+              goalPos.x,
+              lambda,
+              dt,
+            );
+            camera.position.y = THREE.MathUtils.damp(
+              camera.position.y,
+              goalPos.y,
+              lambda,
+              dt,
+            );
+            camera.position.z = THREE.MathUtils.damp(
+              camera.position.z,
+              goalPos.z,
+              lambda,
+              dt,
+            );
+            controls.target.x = THREE.MathUtils.damp(
+              controls.target.x,
+              goalTarget.x,
+              lambda,
+              dt,
+            );
+            controls.target.y = THREE.MathUtils.damp(
+              controls.target.y,
+              goalTarget.y,
+              lambda,
+              dt,
+            );
+            controls.target.z = THREE.MathUtils.damp(
+              controls.target.z,
+              goalTarget.z,
+              lambda,
+              dt,
+            );
+            if (
+              camera.position.distanceTo(goalPos) < 0.015 &&
+              controls.target.distanceTo(goalTarget) < 0.015
+            ) {
+              camera.position.copy(goalPos);
+              controls.target.copy(goalTarget);
+              goalPos = null;
+              goalTarget = null;
+            } else {
+              needsMoreFrames = true;
+            }
+          }
+        }
+
+        controls.update();
+        updateWallVisibility();
+        renderer.render(scene, camera);
+
+        const done = () => {
+          renderBusy = false;
+          if (renderDirty || needsMoreFrames) {
+            requestRender();
+          }
+        };
+
+        if (isSoftwareGl) afterDraw(done);
+        else done();
+      });
+    };
+
+    const setCameraGoal = (pos: THREE.Vector3, target: THREE.Vector3) => {
+      goalPos = pos.clone();
+      goalTarget = target.clone();
+      lastTime = performance.now();
+      requestRender();
+    };
+
+    const onControlsStart = () => {
+      goalPos = null;
+      goalTarget = null;
+    };
+    const onControlsChange = () => requestRender();
+    controls.addEventListener("start", onControlsStart);
+    controls.addEventListener("change", onControlsChange);
+
+    // Direct 3D pointer selection + drag-and-drop (furniture on floor, frames on walls)
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    const dragPlane = new THREE.Plane();
+    const hitPoint = new THREE.Vector3();
+    const floorNormal = new THREE.Vector3(0, 1, 0);
+    const wallNormalVec = new THREE.Vector3();
+    const wallPointVec = new THREE.Vector3();
+
+    type ActiveDrag =
+      | {
+          type: "furniture";
+          id: string;
+          group: THREE.Object3D;
+          offsetX: number;
+          offsetZ: number;
+          pointerId: number;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        }
+      | {
+          type: "frame";
+          id: string;
+          wall: WallId;
+          anchor: WallMountAnchor;
+          group: THREE.Object3D;
+          offsetAxis: number;
+          offsetY: number;
+          pointerId: number;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        }
+      | {
+          type: "architecture";
+          placement: "floor";
+          id: string;
+          group: THREE.Object3D;
+          offsetX: number;
+          offsetZ: number;
+          pointerId: number;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        }
+      | {
+          type: "architecture";
+          placement: "wall";
+          lockY: boolean;
+          id: string;
+          wall: WallId;
+          anchor: WallMountAnchor;
+          group: THREE.Object3D;
+          offsetAxis: number;
+          offsetY: number;
+          pointerId: number;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        };
+
+    let activeDrag: ActiveDrag | null = null;
+    let emptyDownPos: { x: number; y: number } | null = null;
+    let lastHoverCheck = 0;
+    const activePointers = new Set<number>();
+
+    const setPointerFromEvent = (e: PointerEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const findEntityGroup = (
+      entityType: "furniture" | "frame" | "architecture",
+      entityId: string,
+    ): THREE.Object3D | undefined =>
+      entitiesGroup.children.find(
+        (child) =>
+          child.userData?.entityType === entityType &&
+          child.userData?.entityId === entityId,
+      );
+
+    // Capture phase runs BEFORE OrbitControls so grabbing an object pauses orbiting immediately
+    const onPointerDown = (e: PointerEvent) => {
+      activePointers.add(e.pointerId);
+
+      // If a second finger touches down (pinch zoom / 2-finger pan), immediately release any single-finger drag
+      if (activePointers.size > 1) {
+        if (activeDrag) {
+          try {
+            if (renderer.domElement.hasPointerCapture(activeDrag.pointerId)) {
+              renderer.domElement.releasePointerCapture(activeDrag.pointerId);
+            }
+          } catch {
+            // Ignore
+          }
+          activeDrag = null;
+          controls.enabled = true;
+          renderer.domElement.style.cursor = "grab";
+        }
+        emptyDownPos = null;
+        return;
+      }
+
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+
+      setPointerFromEvent(e);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster
+        .intersectObjects(entitiesGroup.children, true)
+        .filter((h) => isObjectTreeVisible(h.object));
+
+      if (hits.length > 0) {
+        const ud = hits[0].object.userData;
+        if (
+          (ud?.entityType === "furniture" ||
+            ud?.entityType === "frame" ||
+            ud?.entityType === "architecture") &&
+          typeof ud.entityId === "string"
+        ) {
+          const targetGroup = findEntityGroup(ud.entityType, ud.entityId);
+          if (!targetGroup || !targetGroup.visible) return;
+
+          const currentRoom = roomRef.current;
+
+          if (ud.entityType === "furniture") {
+            dragPlane.set(floorNormal, 0);
+            if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+            activeDrag = {
+              type: "furniture",
+              id: ud.entityId,
+              group: targetGroup,
+              offsetX: targetGroup.position.x - hitPoint.x,
+              offsetZ: targetGroup.position.z - hitPoint.z,
+              pointerId: e.pointerId,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              moved: false,
+            };
+          } else if (ud.entityType === "frame") {
+            const frameData = framesRef.current.find((f) => f.id === ud.entityId);
+            if (!frameData) return;
+
+            const anchor = getWallMountAnchor(currentRoom, frameData.wall);
+            const anchorXM = anchor.anchorXCm * CM_TO_M;
+            const anchorZM = anchor.anchorZCm * CM_TO_M;
+            wallNormalVec.set(anchor.inwardX, 0, anchor.inwardZ);
+            wallPointVec.set(
+              anchorXM + anchor.inwardX * 0.002,
+              0,
+              anchorZM + anchor.inwardZ * 0.002,
+            );
+            dragPlane.setFromNormalAndCoplanarPoint(wallNormalVec, wallPointVec);
+
+            if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+            const currentAxis =
+              (targetGroup.position.x - anchorXM) * anchor.rightX +
+              (targetGroup.position.z - anchorZM) * anchor.rightZ;
+            const hitAxis =
+              (hitPoint.x - anchorXM) * anchor.rightX +
+              (hitPoint.z - anchorZM) * anchor.rightZ;
+
+            activeDrag = {
+              type: "frame",
+              id: ud.entityId,
+              wall: frameData.wall,
+              anchor,
+              group: targetGroup,
+              offsetAxis: currentAxis - hitAxis,
+              offsetY: targetGroup.position.y - hitPoint.y,
+              pointerId: e.pointerId,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              moved: false,
+            };
+          } else {
+            const archData = architectureRef.current.find(
+              (a) => a.id === ud.entityId,
+            );
+            if (!archData) return;
+
+            if (archData.placement === "floor") {
+              dragPlane.set(floorNormal, 0);
+              if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+              activeDrag = {
+                type: "architecture",
+                placement: "floor",
+                id: ud.entityId,
+                group: targetGroup,
+                offsetX: targetGroup.position.x - hitPoint.x,
+                offsetZ: targetGroup.position.z - hitPoint.z,
+                pointerId: e.pointerId,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                moved: false,
+              };
+            } else {
+              const wall = archData.wall ?? "north";
+              const anchor = getWallMountAnchor(currentRoom, wall);
+              const anchorXM = anchor.anchorXCm * CM_TO_M;
+              const anchorZM = anchor.anchorZCm * CM_TO_M;
+              wallNormalVec.set(anchor.inwardX, 0, anchor.inwardZ);
+              wallPointVec.set(
+                anchorXM + anchor.inwardX * 0.002,
+                0,
+                anchorZM + anchor.inwardZ * 0.002,
+              );
+              dragPlane.setFromNormalAndCoplanarPoint(wallNormalVec, wallPointVec);
+
+              if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+              const currentAxis =
+                (targetGroup.position.x - anchorXM) * anchor.rightX +
+                (targetGroup.position.z - anchorZM) * anchor.rightZ;
+              const hitAxis =
+                (hitPoint.x - anchorXM) * anchor.rightX +
+                (hitPoint.z - anchorZM) * anchor.rightZ;
+
+              activeDrag = {
+                type: "architecture",
+                placement: "wall",
+                lockY:
+                  archData.kind === "door" || archData.kind === "french-window",
+                id: ud.entityId,
+                wall,
+                anchor,
+                group: targetGroup,
+                offsetAxis: currentAxis - hitAxis,
+                offsetY: targetGroup.position.y - hitPoint.y,
+                pointerId: e.pointerId,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                moved: false,
+              };
+            }
+          }
+
+          emptyDownPos = null;
+          goalPos = null;
+          goalTarget = null;
+          controls.enabled = false;
+          e.stopImmediatePropagation();
+          try {
+            renderer.domElement.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore pointer capture errors on synthetic events
+          }
+          renderer.domElement.style.cursor = "grabbing";
+          return;
+        }
+      }
+
+      emptyDownPos = { x: e.clientX, y: e.clientY };
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (activeDrag && activeDrag.pointerId === e.pointerId) {
+        const threshold = e.pointerType === "touch" ? 7 : 3;
+        if (
+          !activeDrag.moved &&
+          Math.hypot(
+            e.clientX - activeDrag.startClientX,
+            e.clientY - activeDrag.startClientY,
+          ) > threshold
+        ) {
+          activeDrag.moved = true;
+        }
+
+        if (!activeDrag.moved) return;
+
+        setPointerFromEvent(e);
+        raycaster.setFromCamera(pointer, camera);
+        if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+        const currentRoom = roomRef.current;
+        const roomH = currentRoom.heightCm * CM_TO_M;
+
+        if (
+          activeDrag.type === "furniture" ||
+          (activeDrag.type === "architecture" &&
+            activeDrag.placement === "floor")
+        ) {
+          const marginCm = activeDrag.type === "architecture" ? 14 : 26;
+          const rawXCm = (hitPoint.x + activeDrag.offsetX) / CM_TO_M;
+          const rawZCm = (hitPoint.z + activeDrag.offsetZ) / CM_TO_M;
+          const floorPoly = getRoomFloorPolygonCm(currentRoom);
+          const clamped = clampPointToPolygonCm(
+            rawXCm,
+            rawZCm,
+            floorPoly,
+            marginCm,
+          );
+          activeDrag.group.position.x = clamped.xCm * CM_TO_M;
+          activeDrag.group.position.z = clamped.zCm * CM_TO_M;
+        } else {
+          const { anchor } = activeDrag;
+          const anchorXM = anchor.anchorXCm * CM_TO_M;
+          const anchorZM = anchor.anchorZCm * CM_TO_M;
+          const wallHalfSpan = Math.max(
+            0.25,
+            anchor.spanCm * CM_TO_M * 0.5 - 0.18,
+          );
+          const hitAxis =
+            (hitPoint.x - anchorXM) * anchor.rightX +
+            (hitPoint.z - anchorZM) * anchor.rightZ;
+          const nextAxis = THREE.MathUtils.clamp(
+            hitAxis + activeDrag.offsetAxis,
+            -wallHalfSpan,
+            wallHalfSpan,
+          );
+
+          activeDrag.group.position.x =
+            anchorXM + anchor.rightX * nextAxis + anchor.inwardX * 0.002;
+          activeDrag.group.position.z =
+            anchorZM + anchor.rightZ * nextAxis + anchor.inwardZ * 0.002;
+
+          const lockY =
+            activeDrag.type === "architecture" ? activeDrag.lockY : false;
+          if (!lockY) {
+            const minY = activeDrag.type === "architecture" ? 0.22 : 0.55;
+            const nextY = THREE.MathUtils.clamp(
+              hitPoint.y + activeDrag.offsetY,
+              minY,
+              roomH - 0.2,
+            );
+            activeDrag.group.position.y = nextY;
+          }
+        }
+
+        requestRender();
+        return;
+      }
+
+      // Throttled hover cursor feedback over visible draggable items
+      const now = performance.now();
+      if (now - lastHoverCheck < 60) return;
+      lastHoverCheck = now;
+
+      setPointerFromEvent(e);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster
+        .intersectObjects(entitiesGroup.children, true)
+        .filter((h) => isObjectTreeVisible(h.object));
+      renderer.domElement.style.cursor = hits.length > 0 ? "grab" : "default";
+    };
+
+    const finishDrag = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+
+      if (activeDrag && activeDrag.pointerId === e.pointerId) {
+        const finished = activeDrag;
+        activeDrag = null;
+        controls.enabled = true;
+        renderer.domElement.style.cursor = "grab";
+        try {
+          if (renderer.domElement.hasPointerCapture(finished.pointerId)) {
+            renderer.domElement.releasePointerCapture(finished.pointerId);
+          }
+        } catch {
+          // Ignore
+        }
+
+        onSelectRef.current({ type: finished.type, id: finished.id });
+
+        if (finished.moved) {
+          if (finished.type === "furniture") {
+            const xCm = Math.round(finished.group.position.x / CM_TO_M);
+            const zCm = Math.round(finished.group.position.z / CM_TO_M);
+            onMoveFurnitureRef.current(finished.id, xCm, zCm);
+          } else if (finished.type === "frame") {
+            const { anchor } = finished;
+            const rawAxis =
+              (finished.group.position.x - anchor.anchorXCm * CM_TO_M) *
+                anchor.rightX +
+              (finished.group.position.z - anchor.anchorZCm * CM_TO_M) *
+                anchor.rightZ;
+            const offsetXCm = Math.round(rawAxis / CM_TO_M);
+            const centerYCm = Math.round(finished.group.position.y / CM_TO_M);
+            onMoveFrameRef.current(finished.id, offsetXCm, centerYCm);
+          } else if (finished.placement === "floor") {
+            const xCm = Math.round(finished.group.position.x / CM_TO_M);
+            const zCm = Math.round(finished.group.position.z / CM_TO_M);
+            onMoveArchitectureRef.current(finished.id, { xCm, zCm });
+          } else {
+            const { anchor } = finished;
+            const rawAxis =
+              (finished.group.position.x - anchor.anchorXCm * CM_TO_M) *
+                anchor.rightX +
+              (finished.group.position.z - anchor.anchorZCm * CM_TO_M) *
+                anchor.rightZ;
+            const offsetXCm = Math.round(rawAxis / CM_TO_M);
+            const centerYCm = Math.round(finished.group.position.y / CM_TO_M);
+            onMoveArchitectureRef.current(
+              finished.id,
+              finished.lockY ? { offsetXCm } : { offsetXCm, centerYCm },
+            );
+          }
+        }
+        return;
+      }
+
+      if (emptyDownPos) {
+        const dx = e.clientX - emptyDownPos.x;
+        const dy = e.clientY - emptyDownPos.y;
+        emptyDownPos = null;
+        if (Math.hypot(dx, dy) <= 6) {
+          onSelectRef.current(null);
+        }
+      }
+    };
+
+    renderer.domElement.addEventListener("pointerdown", onPointerDown, true);
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    renderer.domElement.addEventListener("pointerup", finishDrag);
+    renderer.domElement.addEventListener("pointercancel", finishDrag);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglError("El contexto WebGL se ha interrumpido.");
+    };
+    const onContextRestored = () => {
+      setWebglError(null);
+      requestRender();
+    };
+    renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+    renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
+
+    const handleResize = () => {
+      if (!container) return;
+      const width = container.clientWidth || window.innerWidth;
+      const height = container.clientHeight || window.innerHeight;
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      renderer.setSize(width, height);
+      requestRender();
+    };
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
+
+    const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+    sceneRefs.current = {
+      scene,
+      camera,
+      renderer,
+      controls,
+      roomGroup,
+      entitiesGroup,
+      hemiLight,
+      keyLight,
+      fillLight,
+      isSoftwareGl,
+      maxAnisotropy,
+      requestRender,
+      setCameraGoal,
+    };
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+    requestRender();
+
+    return () => {
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      resizeObserver.disconnect();
+      controls.removeEventListener("start", onControlsStart);
+      controls.removeEventListener("change", onControlsChange);
+      controls.dispose();
+      renderer.domElement.removeEventListener(
+        "pointerdown",
+        onPointerDown,
+        true,
+      );
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("pointerup", finishDrag);
+      renderer.domElement.removeEventListener("pointercancel", finishDrag);
+      renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
+      renderer.domElement.removeEventListener(
+        "webglcontextrestored",
+        onContextRestored,
+      );
+      disposeObjectTree(roomGroup);
+      disposeObjectTree(entitiesGroup);
+      envRT.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+      sceneRefs.current = null;
+    };
+  }, []);
+
+  // Rebuild room architecture whenever room dimensions, wall paint, eye-level guide, or AR mode changes
+  useEffect(() => {
+    const ctx = sceneRefs.current;
+    if (!ctx) return;
+
+    const {
+      scene,
+      renderer,
+      roomGroup,
+      hemiLight,
+      keyLight,
+      fillLight,
+      maxAnisotropy,
+      requestRender,
+    } = ctx;
+
+    disposeObjectTree(roomGroup);
+    roomGroup.clear();
+
+    // Apply room lighting preset
+    if (room.lightingPreset === "warm") {
+      hemiLight.color.setHex(0xfff2df);
+      hemiLight.groundColor.setHex(0xd6c2a8);
+      hemiLight.intensity = 0.88;
+      keyLight.color.setHex(0xffdfba);
+      keyLight.intensity = 1.65;
+      fillLight.color.setHex(0xf3dec4);
+      fillLight.intensity = 0.46;
+      renderer.toneMappingExposure = 1.06;
+    } else if (room.lightingPreset === "evening") {
+      hemiLight.color.setHex(0xbcc9db);
+      hemiLight.groundColor.setHex(0x918372);
+      hemiLight.intensity = 0.62;
+      keyLight.color.setHex(0xffd2a1);
+      keyLight.intensity = 1.15;
+      fillLight.color.setHex(0x9fb5d1);
+      fillLight.intensity = 0.36;
+      renderer.toneMappingExposure = 0.96;
+    } else {
+      hemiLight.color.setHex(0xeaf0f6);
+      hemiLight.groundColor.setHex(0xd8cbb8);
+      hemiLight.intensity = 0.92;
+      keyLight.color.setHex(0xfff4e4);
+      keyLight.intensity = 1.55;
+      fillLight.color.setHex(0xdfe8f2);
+      fillLight.intensity = 0.48;
+      renderer.toneMappingExposure = 1.08;
+    }
+
+    if (arMode) {
+      wallCutawayRef.current.entries = [];
+      scene.background = null;
+      renderer.setClearColor(0x000000, 0);
+      requestRender();
+      return;
+    }
+
+    const bgHex =
+      room.lightingPreset === "evening"
+        ? 0xd6d5d2
+        : room.lightingPreset === "warm"
+          ? 0xf1ece3
+          : 0xefede8;
+    scene.background = new THREE.Color(bgHex);
+    renderer.setClearColor(bgHex, 1);
+
+    const rh = room.heightCm * CM_TO_M;
+    const wallT = 0.1;
+    const floorPolygon = getRoomFloorPolygonCm(room);
+    const wallSegments = getRoomWallSegments(room);
+
+    // Extruded oak plank floor matching any rectangular, L-shaped, chamfered, or custom polygon
+    const floorTex = createOakFloorTexture(room.floorTone, maxAnisotropy);
+    floorTex.repeat.set(0.75, 0.75);
+    const floorTopMat = new THREE.MeshStandardMaterial({
+      map: floorTex,
+      roughness: 0.68,
+      metalness: 0.02,
+    });
+    const floorEdgeMat = new THREE.MeshStandardMaterial({
+      color:
+        room.floorTone === "ash-grey"
+          ? 0x9f9b93
+          : room.floorTone === "oak-light"
+            ? 0xc6b497
+            : 0xab8c64,
+      roughness: 0.75,
+      metalness: 0.02,
+    });
+
+    const floorShape = new THREE.Shape();
+    floorPolygon.forEach((pt, idx) => {
+      const sx = pt.xCm * CM_TO_M;
+      const sy = -pt.zCm * CM_TO_M;
+      if (idx === 0) floorShape.moveTo(sx, sy);
+      else floorShape.lineTo(sx, sy);
+    });
+    floorShape.closePath();
+
+    const floorGeo = new THREE.ExtrudeGeometry(floorShape, {
+      depth: 0.06,
+      bevelEnabled: false,
+    });
+    floorGeo.rotateX(-Math.PI / 2);
+    floorGeo.translate(0, -0.06, 0);
+
+    const floorMesh = new THREE.Mesh(floorGeo, [floorTopMat, floorEdgeMat]);
+    floorMesh.receiveShadow = true;
+    roomGroup.add(floorMesh);
+
+    // Complete 4-wall architectural enclosure with smart 360° camera-aware cutaway
+    const wallMaterials: Record<WallId, THREE.MeshStandardMaterial> = {
+      north: new THREE.MeshStandardMaterial({
+        color: new THREE.Color(room.wallColors.north ?? "#f3f1eb"),
+        roughness: 0.9,
+        metalness: 0.0,
+      }),
+      south: new THREE.MeshStandardMaterial({
+        color: new THREE.Color(room.wallColors.south ?? "#f3f1eb"),
+        roughness: 0.9,
+        metalness: 0.0,
+      }),
+      west: new THREE.MeshStandardMaterial({
+        color: new THREE.Color(room.wallColors.west ?? "#f3f1eb"),
+        roughness: 0.9,
+        metalness: 0.0,
+      }),
+      east: new THREE.MeshStandardMaterial({
+        color: new THREE.Color(room.wallColors.east ?? "#f3f1eb"),
+        roughness: 0.9,
+        metalness: 0.0,
+      }),
+    };
+
+    const cutCapMat = new THREE.MeshStandardMaterial({
+      color: 0xd4cec2,
+      roughness: 0.85,
+      metalness: 0.0,
+    });
+
+    const baseboardMat =
+      room.baseboardStyle === "none"
+        ? null
+        : room.baseboardStyle === "oak"
+          ? new THREE.MeshStandardMaterial({ color: 0xb99467, roughness: 0.65 })
+          : new THREE.MeshStandardMaterial({ color: 0xf7f5f0, roughness: 0.55 });
+    const bbH = 0.095;
+    const bbD = 0.016;
+    const cutH = 0.22;
+
+    const matchingGuideSeg = room.showEyeLevelGuide
+      ? wallSegments
+          .filter((s) => s.colorWallId === activeWall && s.lengthCm > 24)
+          .sort((a, b) => b.lengthCm - a.lengthCm)[0]
+      : undefined;
+
+    const nextCutawayEntries: WallCutawayEntry[] = [];
+
+    for (const seg of wallSegments) {
+      const lenM = seg.lengthCm * CM_TO_M;
+      const mx = ((seg.a.xCm + seg.b.xCm) * 0.5) * CM_TO_M;
+      const mz = ((seg.a.zCm + seg.b.zCm) * 0.5) * CM_TO_M;
+      const rotY = Math.atan2(-seg.tz, seg.tx);
+      const wallPosX = mx + seg.outwardX * (wallT * 0.5);
+      const wallPosZ = mz + seg.outwardZ * (wallT * 0.5);
+      const wallMat = wallMaterials[seg.colorWallId];
+
+      // Full-height wall group
+      const fullGroup = new THREE.Group();
+      const wallMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(lenM + wallT, rh, wallT),
+        wallMat,
+      );
+      wallMesh.position.set(wallPosX, rh * 0.5, wallPosZ);
+      wallMesh.rotation.y = rotY;
+      wallMesh.receiveShadow = true;
+      fullGroup.add(wallMesh);
+
+      if (baseboardMat) {
+        const bbMesh = new THREE.Mesh(
+          new THREE.BoxGeometry(lenM, bbH, bbD),
+          baseboardMat,
+        );
+        bbMesh.position.set(
+          mx + seg.inwardX * (bbD * 0.5),
+          bbH * 0.5,
+          mz + seg.inwardZ * (bbD * 0.5),
+        );
+        bbMesh.rotation.y = rotY;
+        fullGroup.add(bbMesh);
+      }
+
+      // Architectural 145 cm eye-level museum guide line attached to active full wall
+      if (matchingGuideSeg === seg) {
+        const guideY = 1.45;
+        const lineMat = new THREE.LineDashedMaterial({
+          color: 0x9c8b75,
+          dashSize: 0.09,
+          gapSize: 0.06,
+          transparent: true,
+          opacity: 0.72,
+        });
+        const inset = 0.08;
+        const pA = new THREE.Vector3(
+          seg.a.xCm * CM_TO_M + seg.tx * inset + seg.inwardX * 0.008,
+          guideY,
+          seg.a.zCm * CM_TO_M + seg.tz * inset + seg.inwardZ * 0.008,
+        );
+        const pB = new THREE.Vector3(
+          seg.b.xCm * CM_TO_M - seg.tx * inset + seg.inwardX * 0.008,
+          guideY,
+          seg.b.zCm * CM_TO_M - seg.tz * inset + seg.inwardZ * 0.008,
+        );
+
+        const geo = new THREE.BufferGeometry().setFromPoints([pA, pB]);
+        const line = new THREE.Line(geo, lineMat);
+        line.computeLineDistances();
+        fullGroup.add(line);
+      }
+
+      // Crisp 22 cm architectural cutaway stub shown when camera is behind this wall
+      const cutawayGroup = new THREE.Group();
+      cutawayGroup.visible = false;
+      const stubMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(lenM + wallT, cutH, wallT),
+        wallMat,
+      );
+      stubMesh.position.set(wallPosX, cutH * 0.5, wallPosZ);
+      stubMesh.rotation.y = rotY;
+      stubMesh.receiveShadow = true;
+      cutawayGroup.add(stubMesh);
+
+      const capMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(lenM + wallT + 0.004, 0.012, wallT + 0.004),
+        cutCapMat,
+      );
+      capMesh.position.set(wallPosX, cutH + 0.006, wallPosZ);
+      capMesh.rotation.y = rotY;
+      cutawayGroup.add(capMesh);
+
+      if (baseboardMat) {
+        const bbStub = new THREE.Mesh(
+          new THREE.BoxGeometry(lenM, bbH, bbD),
+          baseboardMat,
+        );
+        bbStub.position.set(
+          mx + seg.inwardX * (bbD * 0.5),
+          bbH * 0.5,
+          mz + seg.inwardZ * (bbD * 0.5),
+        );
+        bbStub.rotation.y = rotY;
+        cutawayGroup.add(bbStub);
+      }
+
+      roomGroup.add(fullGroup, cutawayGroup);
+      nextCutawayEntries.push({
+        fullGroup,
+        cutawayGroup,
+        centerX: mx,
+        centerZ: mz,
+        outwardX: seg.outwardX,
+        outwardZ: seg.outwardZ,
+        wallId: seg.colorWallId,
+      });
+    }
+
+    const polyBounds = computePolygonBoundsCm(floorPolygon);
+    wallCutawayRef.current = {
+      entries: nextCutawayEntries,
+      roomHeightM: rh,
+      centerX: ((polyBounds.minX + polyBounds.maxX) * 0.5) * CM_TO_M,
+      centerZ: ((polyBounds.minZ + polyBounds.maxZ) * 0.5) * CM_TO_M,
+      maxSpanM: Math.max(polyBounds.widthCm, polyBounds.depthCm) * CM_TO_M,
+    };
+
+    requestRender();
+  }, [room, activeWall, arMode]);
+
+  // Rebuild furniture, wall frames & architectural elements whenever scene items or selection change
+  useEffect(() => {
+    const ctx = sceneRefs.current;
+    if (!ctx) return;
+
+    const { entitiesGroup, maxAnisotropy, requestRender } = ctx;
+    disposeObjectTree(entitiesGroup);
+    entitiesGroup.clear();
+
+    for (const item of furniture) {
+      const isSel =
+        selectedEntity?.type === "furniture" && selectedEntity.id === item.id;
+      entitiesGroup.add(buildFurnitureGroup(item, isSel, maxAnisotropy));
+    }
+
+    for (const frame of frames) {
+      const isSel =
+        selectedEntity?.type === "frame" && selectedEntity.id === frame.id;
+      entitiesGroup.add(
+        buildWallFrameGroup(frame, room, isSel, maxAnisotropy),
+      );
+    }
+
+    for (const el of architecture) {
+      const isSel =
+        selectedEntity?.type === "architecture" && selectedEntity.id === el.id;
+      entitiesGroup.add(buildArchitectureGroup(el, room, isSel));
+    }
+
+    requestRender();
+  }, [furniture, frames, architecture, room, selectedEntity]);
+
+  // Smooth camera choreography when camera preset changes
+  useEffect(() => {
+    const ctx = sceneRefs.current;
+    if (!ctx) return;
+
+    const currentRoom = roomRef.current;
+    const bounds = computePolygonBoundsCm(getRoomFloorPolygonCm(currentRoom));
+    const rw = bounds.widthCm * CM_TO_M;
+    const rd = bounds.depthCm * CM_TO_M;
+    const cx = ((bounds.minX + bounds.maxX) * 0.5) * CM_TO_M;
+    const cz = ((bounds.minZ + bounds.maxZ) * 0.5) * CM_TO_M;
+
+    // Pull camera back proportionally on narrow portrait mobile screens so the entire room fits nicely
+    const aspect = ctx.camera.aspect || 1;
+    const portraitZoomOut =
+      aspect < 0.85 ? Math.min(1.65, 0.92 / Math.max(0.42, aspect)) : 1;
+
+    if (cameraPreset === "perspective") {
+      ctx.setCameraGoal(
+        new THREE.Vector3(
+          cx + rw * 0.36 * portraitZoomOut,
+          2.25 * Math.sqrt(portraitZoomOut),
+          cz + rd * 0.96 * portraitZoomOut,
+        ),
+        new THREE.Vector3(cx, 1.05, cz - rd * 0.14),
+      );
+    } else if (cameraPreset === "wall-north") {
+      ctx.setCameraGoal(
+        new THREE.Vector3(cx, 1.48, cz + rd * 0.62 * portraitZoomOut),
+        new THREE.Vector3(cx, 1.42, bounds.minZ * CM_TO_M),
+      );
+    } else if (cameraPreset === "wall-south") {
+      ctx.setCameraGoal(
+        new THREE.Vector3(cx, 1.48, cz - rd * 0.62 * portraitZoomOut),
+        new THREE.Vector3(cx, 1.42, bounds.maxZ * CM_TO_M),
+      );
+    } else if (cameraPreset === "wall-west") {
+      ctx.setCameraGoal(
+        new THREE.Vector3(cx + rw * 0.56 * portraitZoomOut, 1.48, cz),
+        new THREE.Vector3(bounds.minX * CM_TO_M, 1.42, cz),
+      );
+    } else if (cameraPreset === "wall-east") {
+      ctx.setCameraGoal(
+        new THREE.Vector3(cx - rw * 0.56 * portraitZoomOut, 1.48, cz),
+        new THREE.Vector3(bounds.maxX * CM_TO_M, 1.42, cz),
+      );
+    } else if (cameraPreset === "top") {
+      const topHeight =
+        Math.max(5.5, Math.max(rw, rd) * 1.45) * portraitZoomOut;
+      ctx.setCameraGoal(
+        new THREE.Vector3(cx, topHeight, cz + 0.25),
+        new THREE.Vector3(cx, 0, cz - 0.1),
+      );
+    }
+  }, [cameraPreset, room.widthCm, room.depthCm, room.shapeType]);
+
+  if (webglError) {
+    return (
+      <div className="w-full h-full flex items-center justify-center bg-[#efede8] text-[#2a2824] p-8">
+        <div className="max-w-md border border-[#d6d0c4] bg-white p-6">
+          <h2 className="text-base font-semibold mb-2">Visor 3D no disponible</h2>
+          <p className="text-sm text-[#5f5a51]">{webglError}</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={mountRef}
+      className="w-full h-full relative select-none touch-none cursor-grab active:cursor-grabbing"
+      aria-label="Visor 3D de Nordik Studio AR"
+    />
+  );
+}
