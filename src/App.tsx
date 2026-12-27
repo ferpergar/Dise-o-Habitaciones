@@ -1269,18 +1269,68 @@ export default function App() {
       })),
     };
 
+    const normText = `${targetRoom.name} ${text}`
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+    const tokens = normText.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+    const scoredCatalog = compactCatalogSummary.map((item) => {
+      const hay = `${item.name} ${item.series} ${item.retailer} ${"category" in item ? item.category : "frame"}`
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (hay.includes(tok)) score += 4;
+      }
+      if (
+        (normText.includes("dormitorio") || normText.includes("cama")) &&
+        "category" in item &&
+        (item.category === "bed" || item.category === "sideboard" || item.category === "lamp")
+      ) {
+        score += 3;
+      } else if (
+        (normText.includes("despacho") || normText.includes("oficina") || normText.includes("estudio")) &&
+        "category" in item &&
+        (item.category === "table" || item.category === "chair" || item.category === "bookshelf")
+      ) {
+        score += 3;
+      }
+      return { item, score };
+    });
+
+    // Always include a balanced sample across categories + top keyword matches (max 28 items)
+    const selectedIds = new Set<string>();
+    const relevantCatalog: typeof compactCatalogSummary = [];
+    for (const entry of [...scoredCatalog].sort((a, b) => b.score - a.score)) {
+      if (entry.score > 0 && relevantCatalog.length < 14) {
+        selectedIds.add(entry.item.id);
+        relevantCatalog.push(entry.item);
+      }
+    }
+    const perCatCount: Record<string, number> = {};
+    for (const item of compactCatalogSummary) {
+      if (relevantCatalog.length >= 28) break;
+      if (selectedIds.has(item.id)) continue;
+      const catKey = item.kind === "furniture" && item.category ? item.category : "frame";
+      if ((perCatCount[catKey] ?? 0) >= 2) continue;
+      perCatCount[catKey] = (perCatCount[catKey] ?? 0) + 1;
+      selectedIds.add(item.id);
+      relevantCatalog.push(item);
+    }
+
     try {
       const resp = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
-          history: existingMessages.slice(-8).map((m) => ({
+          history: existingMessages.slice(-6).map((m) => ({
             role: m.role,
             content: m.content,
           })),
           roomContext,
-          catalogSummary: compactCatalogSummary,
+          catalogSummary: relevantCatalog,
         }),
       });
 

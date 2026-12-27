@@ -775,124 +775,6 @@ function sanitizeAiActions(rawActions: unknown): Array<Record<string, unknown>> 
   return cleaned;
 }
 
-const AI_CHAT_RESPONSE_SCHEMA = {
-  type: "object",
-  properties: {
-    reply: {
-      type: "string",
-      description:
-        "Respuesta breve y natural en español explicando la propuesta de interiorismo, la distribución o los cambios aplicados.",
-    },
-    autoApply: {
-      type: "boolean",
-      description:
-        "true si el usuario pide explícitamente añadir, colocar, amueblar, decorar, pintar o quitar elementos en el plano; false si solo pide ideas, consejos o propuestas para revisar primero.",
-    },
-    summary: {
-      type: "string",
-      description:
-        "Resumen corto de 1 línea de las acciones propuestas o aplicadas (ej. 'Salón nórdico con sofá, alfombra y mesa de centro').",
-    },
-    actions: {
-      type: "array",
-      description:
-        "Lista ordenada de acciones concretas sobre la estancia activa (muebles, cuadros, elementos arquitectónicos, pintura, suelo o eliminaciones).",
-      items: {
-        type: "object",
-        properties: {
-          type: {
-            type: "string",
-            enum: [
-              "add_furniture",
-              "add_frame",
-              "add_architecture",
-              "paint_wall",
-              "set_floor_tone",
-              "remove_item",
-              "clear_furniture",
-              "clear_frames",
-            ],
-          },
-          label: { type: "string" },
-          catalogId: { type: "string" },
-          name: { type: "string" },
-          series: { type: "string" },
-          retailer: { type: "string", enum: ["IKEA", "Leroy Merlin", "Estudio"] },
-          category: {
-            type: "string",
-            enum: [
-              "sofa",
-              "table",
-              "sideboard",
-              "bookshelf",
-              "bed",
-              "chair",
-              "lamp",
-              "plant",
-              "rug",
-            ],
-          },
-          widthCm: { type: "number" },
-          depthCm: { type: "number" },
-          heightCm: { type: "number" },
-          xCm: { type: "number" },
-          zCm: { type: "number" },
-          rotationDeg: { type: "number" },
-          colorHex: { type: "string" },
-          priceEur: { type: "number" },
-          wall: { type: "string", enum: ["north", "south", "west", "east"] },
-          wallTarget: {
-            type: "string",
-            enum: ["north", "south", "west", "east", "all"],
-          },
-          offsetXCm: { type: "number" },
-          centerYCm: { type: "number" },
-          finish: {
-            type: "string",
-            enum: ["oak", "black", "white", "walnut", "gold"],
-          },
-          motif: {
-            type: "string",
-            enum: [
-              "bauhaus",
-              "horizon",
-              "botanical",
-              "arches",
-              "monochrome",
-              "nordic-grid",
-            ],
-          },
-          hasMat: { type: "boolean" },
-          archKind: {
-            type: "string",
-            enum: [
-              "window",
-              "french-window",
-              "radiator",
-              "door",
-              "column",
-              "round-column",
-              "partition",
-              "outlet",
-            ],
-          },
-          floorTone: {
-            type: "string",
-            enum: ["oak-natural", "oak-light", "ash-grey"],
-          },
-          targetType: {
-            type: "string",
-            enum: ["furniture", "frame", "architecture"],
-          },
-          targetId: { type: "string" },
-        },
-        required: ["type", "label"],
-      },
-    },
-  },
-  required: ["reply", "autoApply", "summary", "actions"],
-};
-
 async function runGeminiInteractionWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI["interactions"]["create"]>[0],
@@ -1151,45 +1033,65 @@ async function startServer() {
 
     const roomContextJson = JSON.stringify(req.body?.roomContext ?? {}).slice(
       0,
-      9000,
+      4500,
     );
-    const catalogSummaryJson = JSON.stringify(
-      req.body?.catalogSummary ?? [],
-    ).slice(0, 12000);
+    const rawCatalog = Array.isArray(req.body?.catalogSummary)
+      ? req.body.catalogSummary
+      : [];
+    const catalogLines = rawCatalog
+      .slice(0, 32)
+      .map((entry: unknown) => {
+        if (!entry || typeof entry !== "object") return "";
+        const c = entry as Record<string, unknown>;
+        if (c.kind === "frame") {
+          return `${c.id}|cuadro|${c.name}|${c.retailer}|${c.w}x${c.h}cm|${c.finish}|${c.motif}|${c.price}€`;
+        }
+        return `${c.id}|${c.category}|${c.name}|${c.retailer}|${c.w}x${c.d}x${c.h}cm|${c.color}|${c.price}€`;
+      })
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 3600);
 
-    const systemInstruction = `Eres un arquitecto de interiores experto en diseño escandinavo y mediterráneo moderno trabajando dentro de Nordik Studio AR.
-Respondes SIEMPRE en español natural, cercano y conciso (2-4 frases en "reply"), con criterios reales de circulación, proporción, iluminación y estética.
+    const systemInstruction = `Eres un interiorista experto en diseño nórdico/mediterráneo en Nordik Studio AR. Responde SIEMPRE en JSON válido y en español conciso (2-3 frases en "reply").
 
-SISTEMA DE COORDENADAS DEL PLANO 3D (en centímetros):
-- Centro geométrico aproximado en (xCm: 0, zCm: 0).
-- Eje X: negativo = Oeste (izquierda), positivo = Este (derecha).
-- Eje Z: negativo = Norte (pared del fondo), positivo = Sur (pared frontal).
-- Rotación en suelo (rotationDeg): 0° = el frente del mueble mira hacia el Sur (+Z, ideal para sofá/cama/aparador pegados a la pared Norte); 180° = mira hacia el Norte (-Z); 90° = mira hacia el Este (+X, ideal pegado a la pared Oeste); 270° = mira hacia el Oeste (-X, ideal pegado a la pared Este).
-- Para habitaciones en L, chaflán o polígono: coloca TODOS los muebles estrictamente dentro de los vértices floorPolygonCm de la estancia, evitando la zona recortada y dejando al menos 20 cm respecto a paredes y 60 cm de paso libre.
-- Para cuadros y elementos en pared (add_frame / add_architecture de pared): indica "wall" ("north" | "south" | "west" | "east"), "offsetXCm" dentro de [-spanCm/2 + ancho/2, +spanCm/2 - ancho/2], y "centerYCm" (cuadros a ~145 cm, ventanas ~145 cm, puertas ~102 cm, radiadores ~44 cm, enchufes ~35 cm).
+COORDENADAS 3D (cm):
+- Centro (0,0). -X=Oeste, +X=Este, -Z=Norte(fondo), +Z=Sur(frente).
+- rotationDeg: 0=mira Sur(+Z), 180=mira Norte(-Z), 90=mira Este(+X), 270=mira Oeste(-X).
+- Coloca los muebles SIEMPRE dentro de floorPolygonCm (respeta recortes en L) dejando ≥20cm a paredes y paso libre.
+- Cuadros/ventanas/puertas/radiadores en pared: wall="north"|"south"|"west"|"east", offsetXCm dentro de wallSpansCm, centerYCm (cuadro 145, ventana 145, puerta 102, radiador 44).
 
-REGLAS DE CATÁLOGO Y ACCIONES:
-- Prioriza productos reales del catálogo adjunto (catalogSummary) indicando su "catalogId" exacto, nombre, tienda, medidas y precio cuando encajen con lo pedido. Si el usuario pide algo especial que no está en el catálogo, créalo con medidas y precio realistas usando retailer "Estudio".
-- Si el usuario pide incorporar, añadir, poner, colocar, amueblar, redecorar, pintar, cambiar suelo o quitar elementos en la estancia: pon "autoApply": true y genera las acciones exactas.
-- Si el usuario solo pide ideas, sugerencias, propuestas o consejo sin ordenar todavía cambios: pon "autoApply": false, explica tu propuesta en "reply" y aun así rellena "actions" con los muebles/cambios concretos recomendados para que el usuario pueda incorporarlos con un solo clic.
-- Si el usuario pide vaciar y reamueblar desde cero, incluye primero "clear_furniture" (y opcionalmente "clear_frames") antes de los nuevos "add_furniture".
-- Para quitar un elemento concreto existente, usa "remove_item" con su "targetType" y su "targetId" exacto del contexto actual.
-- Evita solapar muebles nuevos con muebles existentes que no vayas a eliminar.
-- Usa colores hex válidos (#rrggbb) acordes a la paleta nórdica/cálida o a lo pedido por el usuario.
+REGLAS:
+- Usa productos del catálogo abajo con su "catalogId" exacto cuando encajen; si no, crea piezas realistas con retailer "Estudio".
+- autoApply=true si pide añadir, poner, colocar, amueblar, pintar o quitar; autoApply=false si solo pide ideas/propuestas (rellena igualmente "actions" para aplicar con 1 clic).
+- Para quitar un elemento concreto usa remove_item con su targetType y targetId exacto.
 
-ESTADO ACTUAL DE LA ESTANCIA ACTIVA:
+FORMATO JSON EXACTO:
+{"reply":"string","autoApply":boolean,"summary":"string","actions":[...]}
+Tipos de acción en "actions" (cada una con "type" y "label"):
+- add_furniture: {type,label,catalogId?,name,series,retailer("IKEA"|"Leroy Merlin"|"Estudio"),category("sofa"|"table"|"sideboard"|"bookshelf"|"bed"|"chair"|"lamp"|"plant"|"rug"),widthCm,depthCm,heightCm,xCm,zCm,rotationDeg,colorHex,priceEur}
+- add_frame: {type,label,catalogId?,name,wall,widthCm,heightCm,offsetXCm,centerYCm,finish("oak"|"black"|"white"|"walnut"|"gold"),motif("bauhaus"|"horizon"|"botanical"|"arches"|"monochrome"|"nordic-grid"),hasMat,priceEur}
+- add_architecture: {type,label,archKind("window"|"french-window"|"radiator"|"door"|"column"|"round-column"|"partition"|"outlet"),name,wall?,widthCm,depthCm,heightCm,offsetXCm?,centerYCm?,xCm?,zCm?,rotationDeg?,colorHex?}
+- paint_wall: {type,label,wallTarget("north"|"south"|"west"|"east"|"all"),colorHex}
+- set_floor_tone: {type,label,floorTone("oak-natural"|"oak-light"|"ash-grey")}
+- remove_item: {type,label,targetType("furniture"|"frame"|"architecture"),targetId}
+- clear_furniture: {type,label}
+- clear_frames: {type,label,wall?}
+
+ESTANCIA ACTUAL:
 ${roomContextJson}
 
-CATÁLOGO DE REFERENCIA (IKEA y Leroy Merlin):
-${catalogSummaryJson}`;
+CATÁLOGO (id|tipo|nombre|tienda|medidas|color/acabado|precio):
+${catalogLines}`;
 
-    const historyLines = safeHistory.map(
-      (turn: { role: "user" | "assistant"; content: string }) =>
-        `${turn.role === "user" ? "Usuario" : "Diseñador IA"}: ${turn.content}`,
-    );
+    const historyLines = safeHistory
+      .slice(-6)
+      .map(
+        (turn: { role: "user" | "assistant"; content: string }) =>
+          `${turn.role === "user" ? "Usuario" : "IA"}: ${turn.content}`,
+      );
     const fullInput =
       historyLines.length > 0
-        ? `Conversación previa en esta estancia:\n${historyLines.join("\n")}\n\nNuevo mensaje del usuario:\n${rawMessage}`
+        ? `Historial:\n${historyLines.join("\n")}\n\nUsuario:\n${rawMessage}`
         : rawMessage;
 
     try {
@@ -1199,14 +1101,13 @@ ${catalogSummaryJson}`;
       });
 
       const interaction = await runGeminiInteractionWithRetry(ai, {
-        model: "gemini-helium",
+        model: "gemini-3.5-flash-lite",
         input: fullInput,
         system_instruction: systemInstruction,
-        generation_config: { thinking_level: "low" },
+        generation_config: { thinking_level: "minimal" },
         response_format: {
           type: "text",
           mime_type: "application/json",
-          schema: AI_CHAT_RESPONSE_SCHEMA,
         },
         store: false,
       });
