@@ -262,6 +262,10 @@ export interface AiChatMessage {
   appliedActionIndices?: number[];
   summary?: string;
   canUndo?: boolean;
+  designIdeas?: string[];
+  sources?: GroundedSource[];
+  searchQueries?: string[];
+  usedWebSearch?: boolean;
 }
 
 export interface AiChatResponse {
@@ -269,5 +273,9 @@ export interface AiChatResponse {
   autoApply: boolean;
   summary: string;
   actions: AiRoomAction[];
+  designIdeas?: string[];
+  sources?: GroundedSource[];
+  searchQueries?: string[];
+  usedWebSearch?: boolean;
 }
 

@@ -38,7 +38,12 @@ import {
 } from "./components/StudioViewport";
 import { WallDesignerPanel } from "./components/WallDesignerPanel";
 import {
-  clampPointToPolygonCm,
+  findOptimalFloorArchPlacement,
+  findOptimalFurniturePlacement,
+  findOptimalWallMountPlacement,
+  getFurniturePlacementPriority,
+} from "./utils/aiLayoutSolver";
+import {
   computePolygonAreaSqM,
   computePolygonBoundsCm,
   getRoomFloorPolygonCm,
@@ -64,6 +69,7 @@ import {
   createRoomFromTemplate,
   getEffectiveFrameDimensions,
   normalizeCategory,
+  normalizeSearchText,
   type ArchitecturalTemplate,
 } from "./data/standards";
 import type {
@@ -1162,7 +1168,10 @@ export default function App() {
       let nextFrames = [...proj.frames];
       let nextArchitecture = [...proj.architecture];
 
-      const floorPoly = getRoomFloorPolygonCm(nextRoom);
+      // 1. Apply removals, clears, wall colors, and floor tone first
+      const archActions: AiRoomAction[] = [];
+      const furnitureActions: AiRoomAction[] = [];
+      const frameActions: AiRoomAction[] = [];
 
       for (const action of actions) {
         if (action.type === "clear_furniture") {
@@ -1203,192 +1212,264 @@ export default function App() {
           }
         } else if (action.type === "set_floor_tone" && action.floorTone) {
           nextRoom = { ...nextRoom, floorTone: action.floorTone };
-        } else if (action.type === "add_furniture") {
-          const catalogMatch = action.catalogId
-            ? CURATED_CATALOG.find(
-                (c): c is CatalogFurnitureProduct =>
-                  c.kind === "furniture" && c.id === action.catalogId,
-              )
-            : undefined;
-
-          const widthCm = Math.max(
-            25,
-            Math.min(320, Math.round(action.widthCm ?? catalogMatch?.widthCm ?? 120)),
-          );
-          const depthCm = Math.max(
-            20,
-            Math.min(260, Math.round(action.depthCm ?? catalogMatch?.depthCm ?? 70)),
-          );
-          const category = action.category ?? catalogMatch?.category ?? "table";
-          const heightCm = Math.max(
-            2,
-            Math.min(
-              240,
-              Math.round(
-                action.heightCm ??
-                  catalogMatch?.heightCm ??
-                  (category === "rug" ? 2 : 75),
-              ),
-            ),
-          );
-          const marginCm =
-            category === "rug"
-              ? 12
-              : Math.min(42, Math.max(18, Math.round(Math.min(widthCm, depthCm) * 0.32)));
-          const clamped = clampPointToPolygonCm(
-            action.xCm ?? 0,
-            action.zCm ?? 0,
-            floorPoly,
-            marginCm,
-          );
-
-          nextFurniture.push({
-            id: makeId("furn"),
-            name: action.name ?? catalogMatch?.name ?? action.label,
-            series: action.series ?? catalogMatch?.series ?? "Estudio",
-            retailer: action.retailer ?? catalogMatch?.retailer ?? "Estudio",
-            category,
-            widthCm,
-            depthCm,
-            heightCm,
-            xCm: Math.round(clamped.xCm),
-            zCm: Math.round(clamped.zCm),
-            rotationDeg: (((action.rotationDeg ?? 0) % 360) + 360) % 360,
-            colorHex: action.colorHex ?? catalogMatch?.colorHex ?? "#d6cab8",
-            priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 149,
-            productUrl: catalogMatch?.productUrl ?? null,
-          });
-        } else if (action.type === "add_frame") {
-          const catalogMatch = action.catalogId
-            ? CURATED_CATALOG.find(
-                (c): c is CatalogFrameProduct =>
-                  c.kind === "frame" && c.id === action.catalogId,
-              )
-            : undefined;
-          const wall: WallId = action.wall ?? "north";
-          const anchor = getWallMountAnchor(nextRoom, wall);
-          const widthCm = Math.max(
-            18,
-            Math.min(160, Math.round(action.widthCm ?? catalogMatch?.widthCm ?? 50)),
-          );
-          const heightCm = Math.max(
-            18,
-            Math.min(160, Math.round(action.heightCm ?? catalogMatch?.heightCm ?? 70)),
-          );
-          const halfLimit = Math.max(
-            10,
-            Math.round(anchor.spanCm / 2 - Math.max(widthCm, heightCm) / 2 - 8),
-          );
-          const clampedOffset = Math.max(
-            -halfLimit,
-            Math.min(halfLimit, Math.round(action.offsetXCm ?? 0)),
-          );
-          const clampedY = Math.max(
-            65,
-            Math.min(nextRoom.heightCm - 28, Math.round(action.centerYCm ?? 145)),
-          );
-
-          nextFrames.push({
-            id: makeId("frame"),
-            name: action.name ?? catalogMatch?.name ?? action.label,
-            standardCode:
-              catalogMatch?.standardCode ?? `${widthCm}x${heightCm}`,
-            series: catalogMatch?.series ?? "INSPIRE",
-            retailer: catalogMatch?.retailer ?? "Leroy Merlin",
-            wall,
-            widthCm,
-            heightCm,
-            orientation: widthCm > heightCm ? "landscape" : "portrait",
-            offsetXCm: clampedOffset,
-            centerYCm: clampedY,
-            finish: action.finish ?? catalogMatch?.finish ?? "oak",
-            hasMat: action.hasMat ?? catalogMatch?.hasMat ?? true,
-            motif: action.motif ?? catalogMatch?.motif ?? "bauhaus",
-            priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 24.99,
-            priceSource: "referencia",
-            productUrl: catalogMatch?.productUrl ?? null,
-          });
         } else if (action.type === "add_architecture") {
-          const kind = action.archKind ?? "window";
-          const tpl =
-            ARCHITECTURAL_TEMPLATES.find((t) => t.kind === kind) ??
-            ARCHITECTURAL_TEMPLATES[0];
-          const placement = tpl.placement;
-          const wall: WallId | undefined =
-            placement === "wall" ? (action.wall ?? "north") : undefined;
+          archActions.push(action);
+        } else if (action.type === "add_furniture") {
+          furnitureActions.push(action);
+        } else if (action.type === "add_frame") {
+          frameActions.push(action);
+        }
+      }
 
-          const widthCm = Math.max(
-            5,
-            Math.min(350, roundCmValue(action.widthCm ?? tpl.widthCm)),
+      // 2. Place architectural elements first so furniture and frames route around doors/windows/columns
+      for (const action of archActions) {
+        const kind = action.archKind ?? "window";
+        const tpl =
+          ARCHITECTURAL_TEMPLATES.find((t) => t.kind === kind) ??
+          ARCHITECTURAL_TEMPLATES[0];
+        const placement = tpl.placement;
+        const preferredWall: WallId = action.wall ?? "north";
+
+        let widthCm = Math.max(
+          5,
+          Math.min(350, roundCmValue(action.widthCm ?? tpl.widthCm)),
+        );
+        let depthCm = Math.max(
+          4,
+          Math.min(250, roundCmValue(action.depthCm ?? tpl.depthCm)),
+        );
+        const heightCm =
+          kind === "column" || kind === "round-column"
+            ? nextRoom.heightCm
+            : Math.max(
+                5,
+                Math.min(
+                  nextRoom.heightCm,
+                  roundCmValue(action.heightCm ?? tpl.heightCm),
+                ),
+              );
+
+        if (placement === "wall") {
+          const lockY = kind === "door" || kind === "french-window";
+          const preferredY = lockY
+            ? heightCm * 0.5
+            : (action.centerYCm ?? tpl.defaultCenterYCm);
+          const wallOpts = getRoomWallOptions(nextRoom);
+          const resolvedIdx = resolveWallSegmentIndex(
+            nextRoom,
+            preferredWall,
+            action.wallIndex,
           );
-          const depthCm = Math.max(
-            4,
-            Math.min(250, roundCmValue(action.depthCm ?? tpl.depthCm)),
-          );
-          const heightCm =
-            kind === "column" || kind === "round-column"
-              ? nextRoom.heightCm
-              : Math.max(
-                  5,
-                  Math.min(
-                    nextRoom.heightCm,
-                    roundCmValue(action.heightCm ?? tpl.heightCm),
-                  ),
-                );
-
-          let offsetXCm = 0;
-          let centerYCm = tpl.defaultCenterYCm;
-          let xCm = 0;
-          let zCm = 0;
-
-          if (placement === "wall" && wall) {
-            const anchor = getWallMountAnchor(nextRoom, wall);
-            const halfLimit = Math.max(
-              10,
-              Math.round(anchor.spanCm / 2 - widthCm / 2 - 10),
+          const targetOpt = wallOpts.find((w) => w.index === resolvedIdx);
+          if (targetOpt) {
+            widthCm = Math.min(
+              widthCm,
+              Math.max(15, roundCmValue(targetOpt.lengthCm - 16)),
             );
-            offsetXCm = Math.max(
-              -halfLimit,
-              Math.min(halfLimit, Math.round(action.offsetXCm ?? 0)),
-            );
-            centerYCm =
-              kind === "door" || kind === "french-window"
-                ? Math.round(heightCm / 2)
-                : Math.max(
-                    22,
-                    Math.min(
-                      nextRoom.heightCm - 24,
-                      Math.round(action.centerYCm ?? tpl.defaultCenterYCm),
-                    ),
-                  );
-          } else {
-            const clamped = clampPointToPolygonCm(
-              action.xCm ?? 0,
-              action.zCm ?? 0,
-              floorPoly,
-              Math.min(35, Math.round(Math.min(widthCm, depthCm) * 0.4)),
-            );
-            xCm = Math.round(clamped.xCm);
-            zCm = Math.round(clamped.zCm);
           }
+
+          const solved = findOptimalWallMountPlacement(
+            nextRoom,
+            preferredWall,
+            action.wallIndex,
+            widthCm,
+            heightCm,
+            action.offsetXCm ?? 0,
+            preferredY,
+            lockY,
+            nextFrames,
+            nextArchitecture,
+            false,
+          );
+          if (!solved) continue;
 
           nextArchitecture.push({
             id: makeId("arch"),
             name: action.name ?? tpl.name,
             kind,
             placement,
-            wall,
+            wall: solved.wall,
+            wallIndex: solved.wallIndex,
             widthCm,
             depthCm,
             heightCm,
-            offsetXCm,
-            centerYCm,
-            xCm,
-            zCm,
-            rotationDeg: (((action.rotationDeg ?? 0) % 360) + 360) % 360,
+            offsetXCm: solved.offsetXCm,
+            centerYCm: solved.centerYCm,
+            xCm: 0,
+            zCm: 0,
+            rotationDeg: 0,
+            colorHex: action.colorHex ?? tpl.colorHex,
+          });
+        } else {
+          const solved = findOptimalFloorArchPlacement(
+            nextRoom,
+            widthCm,
+            depthCm,
+            action.xCm ?? 0,
+            action.zCm ?? 0,
+            action.rotationDeg ?? 0,
+            nextFurniture,
+            nextArchitecture,
+          );
+          if (!solved) continue;
+          widthCm = solved.widthCm;
+          depthCm = solved.depthCm;
+
+          nextArchitecture.push({
+            id: makeId("arch"),
+            name: action.name ?? tpl.name,
+            kind,
+            placement,
+            widthCm,
+            depthCm,
+            heightCm,
+            offsetXCm: 0,
+            centerYCm: tpl.defaultCenterYCm,
+            xCm: solved.xCm,
+            zCm: solved.zCm,
+            rotationDeg: solved.rotationDeg,
             colorHex: action.colorHex ?? tpl.colorHex,
           });
         }
+      }
+
+      // 3. Place furniture in optimal ergonomic priority order (rugs -> beds/sofas -> storage -> tables -> chairs -> accents)
+      //    guaranteeing zero wall clipping (including concave L-rooms) and zero solid collisions
+      const resolvedFurnitureSpecs = furnitureActions.map((action, idx) => {
+        const catalogMatch = action.catalogId
+          ? CURATED_CATALOG.find(
+              (c): c is CatalogFurnitureProduct =>
+                c.kind === "furniture" && c.id === action.catalogId,
+            )
+          : undefined;
+        const category = action.category ?? catalogMatch?.category ?? "table";
+        const widthCm = Math.max(
+          25,
+          Math.min(320, roundCmValue(action.widthCm ?? catalogMatch?.widthCm ?? 120)),
+        );
+        const depthCm = Math.max(
+          20,
+          Math.min(260, roundCmValue(action.depthCm ?? catalogMatch?.depthCm ?? 70)),
+        );
+        const heightCm = Math.max(
+          2,
+          Math.min(
+            nextRoom.heightCm - 5,
+            roundCmValue(
+              action.heightCm ??
+                catalogMatch?.heightCm ??
+                (category === "rug" ? 2 : 75),
+            ),
+          ),
+        );
+        return { action, catalogMatch, category, widthCm, depthCm, heightCm, idx };
+      });
+
+      resolvedFurnitureSpecs.sort(
+        (a, b) =>
+          getFurniturePlacementPriority(a.category) -
+            getFurniturePlacementPriority(b.category) || a.idx - b.idx,
+      );
+
+      for (const spec of resolvedFurnitureSpecs) {
+        const { action, catalogMatch, category, widthCm, depthCm, heightCm } = spec;
+        const solved = findOptimalFurniturePlacement(
+          nextRoom,
+          {
+            category,
+            widthCm,
+            depthCm,
+            preferredXCm: action.xCm ?? 0,
+            preferredZCm: action.zCm ?? 0,
+            preferredRotationDeg: action.rotationDeg ?? 0,
+          },
+          nextFurniture,
+          nextArchitecture,
+        );
+
+        // Never force a colliding or wall-clipping item into the room
+        if (!solved) continue;
+
+        nextFurniture.push({
+          id: makeId("furn"),
+          name: action.name ?? catalogMatch?.name ?? action.label,
+          series: action.series ?? catalogMatch?.series ?? "Estudio",
+          retailer: action.retailer ?? catalogMatch?.retailer ?? "Estudio",
+          category,
+          widthCm: solved.widthCm,
+          depthCm: solved.depthCm,
+          heightCm,
+          xCm: solved.xCm,
+          zCm: solved.zCm,
+          rotationDeg: solved.rotationDeg,
+          colorHex: action.colorHex ?? catalogMatch?.colorHex ?? "#d6cab8",
+          priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 149,
+          productUrl: catalogMatch?.productUrl ?? null,
+        });
+      }
+
+      // 4. Place wall frames without overlapping windows, doors, radiators, or other frames
+      for (const action of frameActions) {
+        const catalogMatch = action.catalogId
+          ? CURATED_CATALOG.find(
+              (c): c is CatalogFrameProduct =>
+                c.kind === "frame" && c.id === action.catalogId,
+            )
+          : undefined;
+        const preferredWall: WallId = action.wall ?? "north";
+        const widthCm = Math.max(
+          18,
+          Math.min(160, Math.round(action.widthCm ?? catalogMatch?.widthCm ?? 50)),
+        );
+        const heightCm = Math.max(
+          18,
+          Math.min(160, Math.round(action.heightCm ?? catalogMatch?.heightCm ?? 70)),
+        );
+        const orientation = widthCm > heightCm ? "landscape" : "portrait";
+        const displayW =
+          orientation === "landscape"
+            ? Math.max(widthCm, heightCm)
+            : Math.min(widthCm, heightCm);
+        const displayH =
+          orientation === "landscape"
+            ? Math.min(widthCm, heightCm)
+            : Math.max(widthCm, heightCm);
+
+        const solved = findOptimalWallMountPlacement(
+          nextRoom,
+          preferredWall,
+          undefined,
+          displayW,
+          displayH,
+          action.offsetXCm ?? 0,
+          action.centerYCm ?? 145,
+          false,
+          nextFrames,
+          nextArchitecture,
+          true,
+        );
+        if (!solved) continue;
+
+        nextFrames.push({
+          id: makeId("frame"),
+          name: action.name ?? catalogMatch?.name ?? action.label,
+          standardCode:
+            catalogMatch?.standardCode ?? `${widthCm}x${heightCm}`,
+          series: catalogMatch?.series ?? "INSPIRE",
+          retailer: catalogMatch?.retailer ?? "Leroy Merlin",
+          wall: solved.wall,
+          widthCm,
+          heightCm,
+          orientation,
+          offsetXCm: solved.offsetXCm,
+          centerYCm: solved.centerYCm,
+          finish: action.finish ?? catalogMatch?.finish ?? "oak",
+          hasMat: action.hasMat ?? catalogMatch?.hasMat ?? true,
+          motif: action.motif ?? catalogMatch?.motif ?? "bauhaus",
+          priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 24.99,
+          priceSource: "referencia",
+          productUrl: catalogMatch?.productUrl ?? null,
+        });
       }
 
       return {
@@ -1426,7 +1507,7 @@ export default function App() {
     setCameraPreset("perspective");
   }, []);
 
-  const handleSendAiMessage = async (text: string) => {
+  const handleSendAiMessage = async (text: string, useWebSearch = true) => {
     const targetRoomId = activeRoom.id;
     const targetRoom = activeRoom;
     const existingMessages = aiMessagesByRoom[targetRoomId] ?? [];
@@ -1462,6 +1543,13 @@ export default function App() {
         west: Math.round(getWallMountAnchor(targetRoom.room, "west").spanCm),
         east: Math.round(getWallMountAnchor(targetRoom.room, "east").spanCm),
       },
+      walls: getRoomWallOptions(targetRoom.room).map((w) => ({
+        index: w.index,
+        label: w.label,
+        wall: w.wallId,
+        lengthCm: w.lengthCm,
+        isInner: w.isInnerRecess,
+      })),
       wallColors: targetRoom.room.wallColors,
       floorTone: targetRoom.room.floorTone,
       existingFurniture: targetRoom.furniture.map((f) => ({
@@ -1490,6 +1578,7 @@ export default function App() {
         kind: a.kind,
         placement: a.placement,
         wall: a.wall,
+        wallIndex: a.wallIndex,
         w: a.widthCm,
         d: a.depthCm,
         h: a.heightCm,
@@ -1499,16 +1588,12 @@ export default function App() {
       })),
     };
 
-    const normText = `${targetRoom.name} ${text}`
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase();
+    const normText = normalizeSearchText(`${targetRoom.name} ${text}`);
     const tokens = normText.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
     const scoredCatalog = compactCatalogSummary.map((item) => {
-      const hay = `${item.name} ${item.series} ${item.retailer} ${"category" in item ? item.category : "frame"}`
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .toLowerCase();
+      const hay = normalizeSearchText(
+        `${item.name} ${item.series} ${item.retailer} ${"category" in item ? item.category : "frame"}`,
+      );
       let score = 0;
       for (const tok of tokens) {
         if (hay.includes(tok)) score += 4;
@@ -1555,6 +1640,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
+          useWebSearch,
           history: existingMessages.slice(-6).map((m) => ({
             role: m.role,
             content: m.content,
@@ -1610,6 +1696,12 @@ export default function App() {
         appliedActionIndices: autoApplied ? actions.map((_, idx) => idx) : [],
         summary: payload.summary ?? "",
         canUndo: autoApplied,
+        designIdeas: Array.isArray(payload.designIdeas) ? payload.designIdeas : [],
+        sources: Array.isArray(payload.sources) ? payload.sources : [],
+        searchQueries: Array.isArray(payload.searchQueries)
+          ? payload.searchQueries
+          : [],
+        usedWebSearch: Boolean(payload.usedWebSearch),
       };
 
       setAiMessagesByRoom((prev) => ({

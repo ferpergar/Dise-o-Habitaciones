@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
+  ExternalLink,
+  Globe,
+  Lightbulb,
   Loader2,
   Plus,
   RotateCcw,
@@ -8,7 +11,13 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { getShapeDisplayLabel } from "../utils/roomGeometry";
+import { FLOOR_TONE_LABELS, WALL_SHORT_LABELS } from "../data/standards";
+import {
+  computePolygonAreaSqM,
+  getRoomFloorPolygonCm,
+  getRoomWallOptions,
+  getShapeDisplayLabel,
+} from "../utils/roomGeometry";
 import type { AiChatMessage, AiRoomAction, RoomProject } from "../types/studio";
 
 interface AiAssistantPanelProps {
@@ -16,7 +25,7 @@ interface AiAssistantPanelProps {
   messages: AiChatMessage[];
   loading: boolean;
   error: string | null;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string, useWebSearch?: boolean) => void;
   onApplyAllActions: (messageId: string, actions: AiRoomAction[]) => void;
   onApplySingleAction: (
     messageId: string,
@@ -28,10 +37,7 @@ interface AiAssistantPanelProps {
 }
 
 const WALL_LABELS: Record<string, string> = {
-  north: "Norte",
-  south: "Sur",
-  west: "Oeste",
-  east: "Este",
+  ...WALL_SHORT_LABELS,
   all: "Todas las paredes",
 };
 
@@ -77,12 +83,7 @@ function formatActionDetail(action: AiRoomAction): string {
       return `${target} · ${action.colorHex ?? ""}`;
     }
     case "set_floor_tone": {
-      const labels: Record<string, string> = {
-        "oak-natural": "Roble natural",
-        "oak-light": "Roble claro",
-        "ash-grey": "Fresno gris",
-      };
-      return labels[action.floorTone ?? "oak-natural"] ?? "Suelo";
+      return FLOOR_TONE_LABELS[action.floorTone ?? "oak-natural"] ?? "Suelo";
     }
     case "remove_item":
       return "Retirar del plano";
@@ -130,6 +131,7 @@ export function AiAssistantPanel({
   onClearChat,
 }: AiAssistantPanelProps) {
   const [draft, setDraft] = useState("");
+  const [webSearchEnabled, setWebSearchEnabled] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -139,44 +141,64 @@ export function AiAssistantPanel({
     }
   }, [messages, loading]);
 
+  const roomStats = useMemo(() => {
+    const poly = getRoomFloorPolygonCm(activeRoom.room);
+    const areaSqM = Number(computePolygonAreaSqM(poly).toFixed(1));
+    const wallCount = getRoomWallOptions(activeRoom.room).length;
+    const isCustomShape =
+      activeRoom.room.shapeType && activeRoom.room.shapeType !== "rectangle";
+    const shapeText = isCustomShape
+      ? getShapeDisplayLabel(activeRoom.room)
+      : "rectangular";
+    return { areaSqM, wallCount, isCustomShape, shapeText };
+  }, [activeRoom.room]);
+
   const quickPrompts = useMemo(() => {
     const lower = activeRoom.name.toLowerCase();
+    const dimsNote = `${activeRoom.room.widthCm}×${activeRoom.room.depthCm} cm (${roomStats.areaSqM} m², ${roomStats.shapeText})`;
+    const webSearchIdeaPrompt = `Busca en internet ideas actuales de diseño y distribución para ${activeRoom.name} de ${dimsNote} según sus ${roomStats.wallCount} paredes`;
+
     if (lower.includes("dormitorio") || lower.includes("habitaci")) {
       return [
-        "¿Qué muebles propones para este dormitorio?",
-        "Amuebla el dormitorio en estilo nórdico cálido",
-        "Añade cómoda, lámpara de pie y díptico sobre la cama",
-        "Pinta la pared norte en verde salvia y añade ventana",
+        webSearchIdeaPrompt,
+        "Amuebla el dormitorio en estilo nórdico cálido sin solapamientos",
+        "Busca ideas de paleta de color, cabecero y cuadros sobre la cama",
+        "Pinta la pared norte en verde salvia y añade iluminación de ambiente",
       ];
     }
     if (lower.includes("despacho") || lower.includes("estudio") || lower.includes("oficina")) {
       return [
-        "Propón una distribución ergonómica para teletrabajo",
-        "Coloca escritorio, librería, silla y planta en el plano",
-        "Añade una ventana en la pared norte y cuadros minimalistas",
-        "Cambia las paredes a tono lino cálido y suelo roble claro",
+        webSearchIdeaPrompt,
+        "Propón una distribución ergonómica para teletrabajo según mis paredes",
+        "Coloca escritorio, librería, silla y planta optimizando el paso",
+        "Busca tendencias Japandi de despacho y aplícalas a las paredes y suelo",
       ];
     }
     return [
-      "¿Qué muebles propones para esta estancia?",
-      "Amuebla el salón desde cero en estilo nórdico",
-      "Añade sofá, alfombra, lámpara y cuadros en la pared norte",
-      "Incorpora ventana en pared este y pinta las paredes de arena",
+      webSearchIdeaPrompt,
+      "Amuebla esta estancia desde cero aprovechando cada pared al máximo",
+      "Busca ideas de zonificación, paleta 60-30-10 y cuadros para estas medidas",
+      "Añade sofá, alfombra, lámpara y decoración nórdica sin bloquear pasos",
     ];
-  }, [activeRoom.name]);
+  }, [
+    activeRoom.name,
+    activeRoom.room.widthCm,
+    activeRoom.room.depthCm,
+    roomStats.areaSqM,
+    roomStats.shapeText,
+    roomStats.wallCount,
+  ]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || loading) return;
     setDraft("");
-    onSendMessage(trimmed);
+    onSendMessage(trimmed, webSearchEnabled);
   };
 
   const shapeLabel =
-    activeRoom.room.shapeType && activeRoom.room.shapeType !== "rectangle"
-      ? ` · ${getShapeDisplayLabel(activeRoom.room)}`
-      : "";
+    roomStats.isCustomShape ? ` · ${roomStats.shapeText}` : "";
 
   return (
     <div className="space-y-2">
@@ -190,24 +212,41 @@ export function AiAssistantPanel({
           <span className="text-[#8a8377] hidden sm:inline" aria-hidden="true">
             ·
           </span>
-          <span className="text-[#5d574e] truncate hidden sm:inline">
-            {activeRoom.name} ({activeRoom.room.widthCm}×{activeRoom.room.depthCm} cm
-            {shapeLabel})
+          <span className="text-[#5d574e] truncate hidden sm:inline tabular-nums">
+            {activeRoom.name} ({activeRoom.room.widthCm}×{activeRoom.room.depthCm} cm ·{" "}
+            {roomStats.areaSqM} m²{shapeLabel})
           </span>
         </div>
 
-        {messages.length > 0 && (
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={onClearChat}
+            onClick={() => setWebSearchEnabled((v) => !v)}
             disabled={loading}
-            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#6d675d] hover:text-[#1c1b18] border border-[#dfd9cd] bg-white whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-            title="Vaciar conversación de esta estancia"
+            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50 ${
+              webSearchEnabled
+                ? "bg-[#1c1b18] text-[#faf9f6] border-[#1c1b18]"
+                : "bg-white text-[#5d574e] border-[#dfd9cd] hover:border-[#1c1b18] hover:text-[#1c1b18]"
+            }`}
+            title="Activar o desactivar búsqueda en Internet de ideas de diseño según las medidas y paredes de esta estancia"
           >
-            <Trash2 className="w-3 h-3" />
-            Limpiar chat
+            <Globe className="w-3 h-3" />
+            <span>{webSearchEnabled ? "Internet: ON" : "Internet: OFF"}</span>
           </button>
-        )}
+
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearChat}
+              disabled={loading}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#6d675d] hover:text-[#1c1b18] border border-[#dfd9cd] bg-white whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              title="Vaciar conversación de esta estancia"
+            >
+              <Trash2 className="w-3 h-3" />
+              Limpiar chat
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Scrollable conversation / empty starter state */}
@@ -218,18 +257,24 @@ export function AiAssistantPanel({
         {messages.length === 0 ? (
           <div className="space-y-2 py-0.5">
             <p className="text-xs text-[#5d574e] leading-relaxed">
-              Coméntame cómo usas <strong className="font-medium text-[#1c1b18]">{activeRoom.name}</strong>, qué estilo prefieres o qué muebles quieres añadir. Puedo proponerte ideas o incorporarlos directamente en el plano 3D.
+              Puedo buscar ideas en Internet adaptadas a las medidas exactas y paredes de{" "}
+              <strong className="font-medium text-[#1c1b18]">{activeRoom.name}</strong>{" "}
+              ({activeRoom.room.widthCm}×{activeRoom.room.depthCm} cm, {roomStats.wallCount}{" "}
+              paredes) e incorporar muebles, pintura y cuadros al plano 3D sin solapamientos.
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-              {quickPrompts.map((prompt) => (
+              {quickPrompts.map((prompt, index) => (
                 <button
                   key={prompt}
                   type="button"
                   disabled={loading}
-                  onClick={() => onSendMessage(prompt)}
-                  className="text-left px-2.5 py-1.5 text-xs bg-white border border-[#dfd9cd] text-[#2f2c27] hover:border-[#1c1b18] hover:bg-[#f6f3ec] transition-colors cursor-pointer disabled:opacity-50"
+                  onClick={() => onSendMessage(prompt, index === 0 ? true : webSearchEnabled)}
+                  className="text-left px-2.5 py-1.5 text-xs bg-white border border-[#dfd9cd] text-[#2f2c27] hover:border-[#1c1b18] hover:bg-[#f6f3ec] transition-colors cursor-pointer disabled:opacity-50 flex items-start gap-1.5"
                 >
-                  {prompt}
+                  {index === 0 && (
+                    <Globe className="w-3.5 h-3.5 text-[#5d574e] shrink-0 mt-0.5" />
+                  )}
+                  <span>{prompt}</span>
                 </button>
               ))}
             </div>
@@ -238,6 +283,8 @@ export function AiAssistantPanel({
           messages.map((msg) => {
             const isUser = msg.role === "user";
             const actions = msg.actions ?? [];
+            const designIdeas = msg.designIdeas ?? [];
+            const sources = msg.sources ?? [];
             const appliedSet = new Set(msg.appliedActionIndices ?? []);
             const allApplied =
               Boolean(msg.applied) ||
@@ -256,6 +303,47 @@ export function AiAssistantPanel({
                   }`}
                 >
                   <p className="leading-relaxed whitespace-pre-line">{msg.content}</p>
+
+                  {!isUser && designIdeas.length > 0 && (
+                    <div className="border-t border-[#ece7de] pt-1.5 space-y-1">
+                      <div className="flex items-center gap-1 text-[10px] font-mono uppercase tracking-wide text-[#756e62]">
+                        <Lightbulb className="w-3 h-3" />
+                        <span>Ideas adaptadas a tu planta</span>
+                      </div>
+                      <ul className="space-y-1 text-[11px] text-[#3c3832] leading-snug">
+                        {designIdeas.map((idea, idx) => (
+                          <li key={`${msg.id}-idea-${idx}`} className="flex items-start gap-1.5">
+                            <span className="text-[#8a8377] select-none">—</span>
+                            <span>{idea}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {!isUser && sources.length > 0 && (
+                    <div className="border-t border-[#ece7de] pt-1.5 space-y-1">
+                      <div className="flex items-center gap-1 text-[10px] font-mono uppercase tracking-wide text-[#756e62]">
+                        <Globe className="w-3 h-3" />
+                        <span>Referencias consultadas en Internet</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {sources.map((src, idx) => (
+                          <a
+                            key={`${msg.id}-src-${idx}`}
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] bg-[#faf8f4] border border-[#dfd9cd] text-[#3c3832] hover:border-[#1c1b18] hover:text-[#1c1b18] transition-colors max-w-[230px]"
+                            title={src.title}
+                          >
+                            <span className="truncate">{src.title}</span>
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0 text-[#756e62]" />
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {!isUser && actions.length > 0 && (
                     <div className="border-t border-[#ece7de] pt-1.5 space-y-1.5">
@@ -348,7 +436,9 @@ export function AiAssistantPanel({
           <div className="flex justify-start">
             <div className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs bg-white border border-[#dfd9cd] text-[#5d574e]">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1c1b18]" />
-              Diseñando propuesta para {activeRoom.name}...
+              {webSearchEnabled
+                ? `Buscando ideas en Internet para ${activeRoom.name} (${activeRoom.room.widthCm}×${activeRoom.room.depthCm} cm)...`
+                : `Diseñando propuesta para ${activeRoom.name}...`}
             </div>
           </div>
         )}
@@ -367,7 +457,11 @@ export function AiAssistantPanel({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           disabled={loading}
-          placeholder={`Escribe para ${activeRoom.name} (ej. "pon un sofá, alfombra y lámpara")...`}
+          placeholder={
+            webSearchEnabled
+              ? `Pide ideas o distribución para ${activeRoom.name} (busca en Internet según medidas y paredes)...`
+              : `Escribe para ${activeRoom.name} (ej. "pon un sofá, alfombra y lámpara")...`
+          }
           className="flex-1 min-w-0 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-2.5 py-1.5 text-sm sm:text-xs text-[#1c1b18] placeholder:text-[#8a8377]"
         />
         <button

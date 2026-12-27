@@ -5,6 +5,7 @@ import type {
   FrameOrientation,
   FurnitureCategory,
   RetailerName,
+  RoomConfig,
   RoomProject,
   RoomTemplateId,
   StandardFrameSpec,
@@ -12,6 +13,35 @@ import type {
   WallFrameItem,
   WallId,
 } from "../types/studio";
+
+export const CM_TO_M = 0.01;
+
+export const WALL_SHORT_LABELS: Record<WallId, string> = {
+  north: "Norte",
+  south: "Sur",
+  west: "Oeste",
+  east: "Este",
+};
+
+export const WALL_FULL_LABELS: Record<WallId, string> = {
+  north: "Pared Norte",
+  south: "Pared Sur",
+  west: "Pared Oeste",
+  east: "Pared Este",
+};
+
+export const FLOOR_TONE_LABELS: Record<RoomConfig["floorTone"], string> = {
+  "oak-natural": "Roble natural",
+  "oak-light": "Roble claro",
+  "ash-grey": "Fresno gris",
+};
+
+export function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
 
 export interface ArchitecturalTemplate {
   kind: ArchitecturalKind;

@@ -16,6 +16,7 @@ import {
   FRAME_FINISHES,
   GALLERY_PRESETS,
   STANDARD_FRAMES,
+  WALL_FULL_LABELS,
   WALL_PAINT_SWATCHES,
   getEffectiveFrameDimensions,
 } from "../data/standards";
@@ -49,13 +50,6 @@ interface WallDesignerPanelProps {
   ) => void;
   onLookupLeroyPrice: (sizeLabel: string, finishLabel: string) => void;
 }
-
-const WALL_LABELS: Record<WallId, string> = {
-  north: "Pared Norte",
-  south: "Pared Sur",
-  west: "Pared Oeste",
-  east: "Pared Este",
-};
 
 export function WallDesignerPanel({
   room,
@@ -104,7 +98,7 @@ export function WallDesignerPanel({
                     : "bg-[#efece5] text-[#4c4841] hover:bg-[#e5e0d6]"
                 }`}
               >
-                {WALL_LABELS[wallId]} ({count})
+                {WALL_FULL_LABELS[wallId]} ({count})
               </button>
             );
           })}

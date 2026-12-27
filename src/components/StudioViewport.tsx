@@ -16,6 +16,7 @@ import {
   buildWallFrameGroup,
 } from "../three/proceduralModels";
 import { createOakFloorTexture } from "../three/proceduralTextures";
+import { CM_TO_M } from "../data/standards";
 import {
   clampPointToPolygonCm,
   computePolygonBoundsCm,
@@ -24,8 +25,6 @@ import {
   getWallMountAnchor,
   type WallMountAnchor,
 } from "../utils/roomGeometry";
-
-const CM_TO_M = 0.01;
 
 export type SelectableEntity = {
   type: "furniture" | "frame" | "architecture";
@@ -839,17 +838,7 @@ export function StudioViewport({
             const xCm = Math.round(finished.group.position.x / CM_TO_M);
             const zCm = Math.round(finished.group.position.z / CM_TO_M);
             onMoveFurnitureRef.current(finished.id, xCm, zCm);
-          } else if (finished.type === "frame") {
-            const { anchor } = finished;
-            const rawAxis =
-              (finished.group.position.x - anchor.anchorXCm * CM_TO_M) *
-                anchor.rightX +
-              (finished.group.position.z - anchor.anchorZCm * CM_TO_M) *
-                anchor.rightZ;
-            const offsetXCm = Math.round(rawAxis / CM_TO_M);
-            const centerYCm = Math.round(finished.group.position.y / CM_TO_M);
-            onMoveFrameRef.current(finished.id, offsetXCm, centerYCm);
-          } else if (finished.placement === "floor") {
+          } else if (finished.type === "architecture" && finished.placement === "floor") {
             const xCm = Math.round(finished.group.position.x / CM_TO_M);
             const zCm = Math.round(finished.group.position.z / CM_TO_M);
             onMoveArchitectureRef.current(finished.id, { xCm, zCm });
@@ -862,10 +851,14 @@ export function StudioViewport({
                 anchor.rightZ;
             const offsetXCm = Math.round(rawAxis / CM_TO_M);
             const centerYCm = Math.round(finished.group.position.y / CM_TO_M);
-            onMoveArchitectureRef.current(
-              finished.id,
-              finished.lockY ? { offsetXCm } : { offsetXCm, centerYCm },
-            );
+            if (finished.type === "frame") {
+              onMoveFrameRef.current(finished.id, offsetXCm, centerYCm);
+            } else {
+              onMoveArchitectureRef.current(
+                finished.id,
+                finished.lockY ? { offsetXCm } : { offsetXCm, centerYCm },
+              );
+            }
           }
         }
         return;

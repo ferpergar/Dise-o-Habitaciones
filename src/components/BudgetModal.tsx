@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Download, ExternalLink, RotateCcw, Trash2, X } from "lucide-react";
-import { getEffectiveFrameDimensions } from "../data/standards";
-import type { RoomProject, WallId } from "../types/studio";
+import { WALL_FULL_LABELS, getEffectiveFrameDimensions } from "../data/standards";
+import type { RoomProject } from "../types/studio";
 
 interface BudgetModalProps {
   open: boolean;
@@ -13,13 +13,6 @@ interface BudgetModalProps {
   onExportJson: () => void;
   onResetProject: () => void;
 }
-
-const WALL_NAMES: Record<WallId, string> = {
-  north: "Pared Norte",
-  south: "Pared Sur",
-  west: "Pared Oeste",
-  east: "Pared Este",
-};
 
 export function BudgetModal({
   open,
@@ -183,7 +176,7 @@ export function BudgetModal({
                         </div>
                         <div className="text-[11px] text-[#6d675d] tabular-nums">
                           {scope === "all" ? `${roomName} · ` : ""}
-                          {f.retailer} · {WALL_NAMES[f.wall]} ·{" "}
+                          {f.retailer} · {WALL_FULL_LABELS[f.wall]} ·{" "}
                           {dim.displayWidthCm}×{dim.displayHeightCm} cm ·{" "}
                           {f.priceSource === "en-vivo"
                             ? "Precio consultado"

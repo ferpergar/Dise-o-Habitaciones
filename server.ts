@@ -844,7 +844,7 @@ function sanitizeAiActions(rawActions: unknown): Array<Record<string, unknown>> 
         typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)
           ? raw.wall
           : "north";
-      cleaned.push({
+      const archAction: Record<string, unknown> = {
         type,
         label,
         archKind,
@@ -853,16 +853,60 @@ function sanitizeAiActions(rawActions: unknown): Array<Record<string, unknown>> 
             ? raw.name.trim().slice(0, 80)
             : label,
         wall,
-        widthCm: clampInt(raw.widthCm, 14, 340, archKind === "door" ? 82 : archKind === "radiator" ? 90 : 140),
-        depthCm: clampInt(raw.depthCm, 4, 120, archKind === "column" || archKind === "round-column" ? 36 : 12),
-        heightCm: clampInt(raw.heightCm, 12, 280, archKind === "door" ? 203 : archKind === "radiator" ? 60 : 125),
+        widthCm: Math.max(
+          5,
+          Math.min(
+            350,
+            Math.round(
+              (Number.isFinite(Number(raw.widthCm))
+                ? Number(raw.widthCm)
+                : archKind === "door"
+                  ? 82
+                  : archKind === "radiator"
+                    ? 90
+                    : 140) * 10,
+            ) / 10,
+          ),
+        ),
+        depthCm: Math.max(
+          4,
+          Math.min(
+            250,
+            Math.round(
+              (Number.isFinite(Number(raw.depthCm))
+                ? Number(raw.depthCm)
+                : archKind === "column" || archKind === "round-column"
+                  ? 36
+                  : 12) * 10,
+            ) / 10,
+          ),
+        ),
+        heightCm: Math.max(
+          5,
+          Math.min(
+            350,
+            Math.round(
+              (Number.isFinite(Number(raw.heightCm))
+                ? Number(raw.heightCm)
+                : archKind === "door"
+                  ? 203
+                  : archKind === "radiator"
+                    ? 60
+                    : 125) * 10,
+            ) / 10,
+          ),
+        ),
         offsetXCm: clampInt(raw.offsetXCm, -450, 450, 0),
-        centerYCm: clampInt(raw.centerYCm, 20, 220, archKind === "door" ? 102 : archKind === "radiator" ? 44 : 145),
+        centerYCm: clampInt(raw.centerYCm, 20, 240, archKind === "door" ? 102 : archKind === "radiator" ? 44 : 145),
         xCm: clampInt(raw.xCm, -500, 500, 0),
         zCm: clampInt(raw.zCm, -500, 500, 0),
         rotationDeg: ((clampInt(raw.rotationDeg, -360, 360, 0) % 360) + 360) % 360,
         colorHex: sanitizeHexColor(raw.colorHex, "#f5f4f0"),
-      });
+      };
+      if (typeof raw.wallIndex === "number" && Number.isFinite(raw.wallIndex)) {
+        archAction.wallIndex = clampInt(raw.wallIndex, 0, 20, 0);
+      }
+      cleaned.push(archAction);
     } else if (type === "paint_wall") {
       const wallTarget =
         raw.wallTarget === "all" ||
@@ -1168,7 +1212,550 @@ async function startServer() {
     });
   });
 
-  // Server-side Gemini interior design chatbot with structured floorplan actions
+  const SHAPE_LABELS_ES: Record<string, string> = {
+    rectangle: "Planta rectangular",
+    "l-ne": "Planta en L (recorte en esquina Noreste)",
+    "l-nw": "Planta en L (recorte en esquina Noroeste)",
+    "l-se": "Planta en L (recorte en esquina Sureste)",
+    "l-sw": "Planta en L (recorte en esquina Suroeste)",
+    "chamfer-ne": "Planta con chaflán Noreste",
+    "chamfer-nw": "Planta con chaflán Noroeste",
+    "alcove-n": "Planta con alcoba/hornacina Norte",
+    custom: "Planta poligonal a medida",
+  };
+
+  const WALL_NAMES_ES: Record<string, string> = {
+    north: "Norte",
+    south: "Sur",
+    west: "Oeste",
+    east: "Este",
+  };
+
+  const ARCH_KIND_ES: Record<string, string> = {
+    window: "Ventana",
+    "french-window": "Balconera/ventanal",
+    radiator: "Radiador",
+    door: "Puerta",
+    column: "Pilar cuadrado",
+    "round-column": "Columna circular",
+    partition: "Tabique interior",
+    outlet: "Enchufe",
+  };
+
+  function buildArchitecturalRoomBrief(rawContext: unknown): string {
+    if (!rawContext || typeof rawContext !== "object") {
+      return "Estancia sin datos geométricos detallados.";
+    }
+    const ctx = rawContext as Record<string, unknown>;
+    const roomName =
+      typeof ctx.roomName === "string" && ctx.roomName.trim()
+        ? ctx.roomName.trim()
+        : "Estancia";
+    const shapeType =
+      typeof ctx.shapeType === "string" ? ctx.shapeType : "rectangle";
+    const shapeDesc = SHAPE_LABELS_ES[shapeType] ?? "Planta a medida";
+    const w = typeof ctx.widthCm === "number" ? Math.round(ctx.widthCm) : 0;
+    const d = typeof ctx.depthCm === "number" ? Math.round(ctx.depthCm) : 0;
+    const h = typeof ctx.heightCm === "number" ? Math.round(ctx.heightCm) : 265;
+    const areaSqM =
+      typeof ctx.areaSqM === "number" && Number.isFinite(ctx.areaSqM)
+        ? ctx.areaSqM
+        : Number(((w * d) / 10000).toFixed(1));
+
+    const sizeTag =
+      areaSqM < 10
+        ? "espacio compacto (<10 m²)"
+        : areaSqM <= 18
+          ? "espacio mediano (10-18 m²)"
+          : "espacio amplio (>18 m²)";
+    const ratio = w > 0 && d > 0 ? Math.max(w / d, d / w) : 1;
+    const proportionTag =
+      ratio >= 1.45 ? ", proporción alargada/estrecha" : ", proporción equilibrada";
+
+    const lines: string[] = [
+      `- Estancia: ${roomName} | ${shapeDesc} | ${areaSqM} m² (${sizeTag}${proportionTag})`,
+      `- Medidas envolventes: ${w} cm ancho (E-O) × ${d} cm fondo (N-S) × ${h} cm altura`,
+    ];
+
+    if (Array.isArray(ctx.walls) && ctx.walls.length > 0) {
+      const wallSummary = ctx.walls
+        .slice(0, 12)
+        .map((wallEntry: unknown) => {
+          if (!wallEntry || typeof wallEntry !== "object") return "";
+          const wl = wallEntry as Record<string, unknown>;
+          const label =
+            typeof wl.label === "string" && wl.label.trim()
+              ? wl.label.trim()
+              : `Pared ${Number(wl.index ?? 0) + 1}`;
+          const len =
+            typeof wl.lengthCm === "number"
+              ? `${Number(wl.lengthCm.toFixed(1))} cm`
+              : "";
+          const innerTag = wl.isInner ? " [pared interior del recorte/L]" : "";
+          return `${label}: ${len}${innerTag}`;
+        })
+        .filter(Boolean);
+      if (wallSummary.length > 0) {
+        lines.push(`- Disposición de paredes (${wallSummary.length}): ${wallSummary.join(" | ")}`);
+      }
+    }
+
+    if (Array.isArray(ctx.existingArchitecture) && ctx.existingArchitecture.length > 0) {
+      const archSummary = ctx.existingArchitecture
+        .slice(0, 14)
+        .map((a: unknown) => {
+          if (!a || typeof a !== "object") return "";
+          const item = a as Record<string, unknown>;
+          const kind =
+            typeof item.kind === "string"
+              ? ARCH_KIND_ES[item.kind] ?? item.kind
+              : "Elemento";
+          const wall =
+            typeof item.wall === "string"
+              ? `pared ${WALL_NAMES_ES[item.wall] ?? item.wall}`
+              : "en planta";
+          const size =
+            typeof item.w === "number" && typeof item.h === "number"
+              ? `${Math.round(item.w)}×${Math.round(item.h)}cm`
+              : "";
+          return `${kind} (${wall}${size ? `, ${size}` : ""})`;
+        })
+        .filter(Boolean);
+      if (archSummary.length > 0) {
+        lines.push(`- Huecos y estructura fija: ${archSummary.join("; ")}`);
+      }
+    }
+
+    if (Array.isArray(ctx.existingFurniture) && ctx.existingFurniture.length > 0) {
+      lines.push(`- Muebles actuales en el plano: ${ctx.existingFurniture.length}`);
+    } else {
+      lines.push("- Estancia actualmente vacía de muebles (lista para distribuir)");
+    }
+
+    return lines.join("\n");
+  }
+
+  function shouldEnableWebSearch(
+    rawMessage: string,
+    explicitToggle: unknown,
+  ): boolean {
+    const normalized = stripAccents(rawMessage).trim();
+
+    const explicitWebAsk =
+      /\b(internet|web|online|google|busca\w*\s+(en\s+)?(internet|la\s+web|online|ideas|tendencias|inspiracion|ejemplos))\b/.test(
+        normalized,
+      );
+    if (explicitWebAsk) return true;
+
+    const isPureRemoval =
+      /^(quita|borra|elimina|vacia|limpia|retira)\b/.test(normalized) &&
+      !/\b(ideas|diseno|inspiraci|distribucion|estilo|tendencia|busca)\b/.test(
+        normalized,
+      );
+
+    if (explicitToggle === true) {
+      return !isPureRemoval;
+    }
+    if (explicitToggle === false) {
+      return false;
+    }
+
+    return /\b(busca|buscar|ideas|inspiraci\w*|tendencia\w*|ejemplos|referencia\w*|diseno|distribucion|como distribuir|como decorar|como amueblar|estilo\w*|propuesta\w*|propon\w*|recomienda\w*|sugiere\w*)\b/.test(
+      normalized,
+    );
+  }
+
+  function extractJsonObjectFromText(
+    rawText: string,
+  ): Record<string, unknown> | null {
+    const cleaned = rawText
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    try {
+      const direct = JSON.parse(cleaned);
+      if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+        return direct as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to balanced-brace extraction
+    }
+
+    const fenceMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) {
+      try {
+        const fenced = JSON.parse(fenceMatch[1].trim());
+        if (fenced && typeof fenced === "object" && !Array.isArray(fenced)) {
+          return fenced as Record<string, unknown>;
+        }
+      } catch {
+        // Continue to brace scanner
+      }
+    }
+
+    const firstBrace = rawText.indexOf("{");
+    if (firstBrace === -1) return null;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = firstBrace; i < rawText.length; i++) {
+      const ch = rawText[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const candidate = rawText.slice(firstBrace, i + 1);
+          try {
+            const parsed = JSON.parse(candidate);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>;
+            }
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  interface WebDesignResult {
+    title: string;
+    url: string;
+    snippet: string;
+    publisher: string;
+  }
+
+  function decodeXmlEntities(raw: string): string {
+    return raw
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&#(\d+);/g, (_m, dec) => {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;|&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function unwrapSearchUrl(rawLink: string): string | null {
+    const decoded = rawLink.replace(/&amp;/g, "&").trim();
+    try {
+      const parsed = new URL(decoded);
+      if (
+        parsed.hostname.endsWith("bing.com") &&
+        parsed.pathname.includes("apiclick")
+      ) {
+        const target = parsed.searchParams.get("url");
+        if (target) {
+          return sanitizeHttpUrl(target);
+        }
+      }
+      return sanitizeHttpUrl(decoded);
+    } catch {
+      return sanitizeHttpUrl(decoded);
+    }
+  }
+
+  function buildRoomWebSearchQueries(
+    rawContext: unknown,
+    rawMessage: string,
+  ): string[] {
+    const ctx =
+      rawContext && typeof rawContext === "object"
+        ? (rawContext as Record<string, unknown>)
+        : {};
+    const roomName =
+      typeof ctx.roomName === "string" ? ctx.roomName.trim().toLowerCase() : "";
+    const msgNorm = stripAccents(rawMessage);
+    const roomNorm = stripAccents(roomName);
+
+    let roomKeyword = "salón";
+    if (roomNorm.includes("dormitorio") || msgNorm.includes("dormitorio")) {
+      roomKeyword = "dormitorio";
+    } else if (
+      roomNorm.includes("despacho") ||
+      roomNorm.includes("oficina") ||
+      roomNorm.includes("estudio") ||
+      msgNorm.includes("despacho") ||
+      msgNorm.includes("teletrabajo")
+    ) {
+      roomKeyword = "despacho";
+    } else if (roomNorm.includes("comedor") || msgNorm.includes("comedor")) {
+      roomKeyword = "salón comedor";
+    } else if (roomNorm.includes("habitacion") || msgNorm.includes("habitacion")) {
+      roomKeyword = "habitación";
+    }
+
+    const shapeType =
+      typeof ctx.shapeType === "string" ? ctx.shapeType : "rectangle";
+    const w = typeof ctx.widthCm === "number" ? ctx.widthCm : 0;
+    const d = typeof ctx.depthCm === "number" ? ctx.depthCm : 0;
+    const areaSqM =
+      typeof ctx.areaSqM === "number" && Number.isFinite(ctx.areaSqM)
+        ? ctx.areaSqM
+        : w > 0 && d > 0
+          ? (w * d) / 10000
+          : 0;
+    const ratio = w > 0 && d > 0 ? Math.max(w / d, d / w) : 1;
+
+    let shapeKeyword = "";
+    if (shapeType.startsWith("l-")) {
+      shapeKeyword = "en L";
+    } else if (shapeType.startsWith("chamfer")) {
+      shapeKeyword = "con chaflán";
+    } else if (shapeType.startsWith("alcove")) {
+      shapeKeyword = "con rincón";
+    } else if (shapeType === "custom") {
+      shapeKeyword = "planta irregular";
+    } else if (ratio >= 1.45) {
+      shapeKeyword = "alargado";
+    } else if (areaSqM > 0 && areaSqM < 11) {
+      shapeKeyword = "pequeño";
+    } else if (areaSqM > 20) {
+      shapeKeyword = "grande";
+    } else {
+      shapeKeyword = "rectangular";
+    }
+
+    const styleKeywords = [
+      "nordico",
+      "japandi",
+      "mediterraneo",
+      "minimalista",
+      "industrial",
+      "boho",
+      "moderno",
+      "rustico",
+      "calido",
+      "elegante",
+      "cuadros",
+      "iluminacion",
+      "colores",
+      "pintura",
+      "paredes",
+      "alfombra",
+      "almacenaje",
+    ].filter((kw) => msgNorm.includes(kw));
+
+    const roundedArea = areaSqM >= 5 ? `${Math.round(areaSqM)} m2` : "";
+    const q1 = [
+      "distribuir",
+      roomKeyword,
+      shapeKeyword,
+      roundedArea,
+      "ideas decoración",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const q2 = Array.from(
+      new Set(
+        [
+          "ideas",
+          "decoración",
+          roomKeyword,
+          ...styleKeywords.slice(0, 2),
+          styleKeywords.length === 0 ? shapeKeyword : "",
+          "paredes",
+          "distribución",
+          "muebles",
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .split(/\s+/),
+      ),
+    ).join(" ");
+
+    return Array.from(new Set([q1, q2])).slice(0, 2);
+  }
+
+  async function fetchRssResults(
+    url: string,
+    provider: "bing" | "google",
+  ): Promise<WebDesignResult[]> {
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept-Language": "es-ES,es;q=0.9",
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) return [];
+      const xml = await resp.text();
+      const itemMatches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)];
+      const results: WebDesignResult[] = [];
+
+      for (const m of itemMatches.slice(0, 10)) {
+        const block = m[1];
+        const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "";
+        const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "";
+        const rawDesc =
+          block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] ?? "";
+        const rawSource =
+          block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] ?? "";
+
+        const title = decodeXmlEntities(rawTitle);
+        const safeUrl = unwrapSearchUrl(rawLink);
+        if (!title || !safeUrl) continue;
+
+        let publisher = decodeXmlEntities(rawSource);
+        if (!publisher) {
+          try {
+            publisher = new URL(safeUrl).hostname.replace(/^www\./, "");
+          } catch {
+            publisher = provider === "bing" ? "Web" : "Google News";
+          }
+        }
+        const snippet =
+          provider === "bing"
+            ? decodeXmlEntities(rawDesc).slice(0, 240)
+            : title;
+
+        results.push({
+          title: title.slice(0, 130),
+          url: safeUrl,
+          snippet,
+          publisher: publisher.slice(0, 50),
+        });
+      }
+      return results;
+    } catch {
+      return [];
+    }
+  }
+
+  async function searchInteriorDesignWeb(
+    rawContext: unknown,
+    rawMessage: string,
+  ): Promise<{ results: WebDesignResult[]; queries: string[] }> {
+    const queries = buildRoomWebSearchQueries(rawContext, rawMessage);
+    const fetches: Array<Promise<WebDesignResult[]>> = [];
+
+    for (const q of queries) {
+      fetches.push(
+        fetchRssResults(
+          `https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss&mkt=es-ES`,
+          "bing",
+        ),
+      );
+      fetches.push(
+        fetchRssResults(
+          `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=es&gl=ES&ceid=ES:es`,
+          "google",
+        ),
+      );
+    }
+
+    const batches = await Promise.all(fetches);
+    const all = batches.flat();
+
+    const designTerms = [
+      "salon",
+      "dormitorio",
+      "despacho",
+      "habitacion",
+      "decora",
+      "distribui",
+      "distribucion",
+      "interioris",
+      "mueble",
+      "sofa",
+      "pared",
+      "cuadro",
+      "color",
+      "nordic",
+      "japandi",
+      "luz",
+      "espacio",
+      "casa",
+      "planta",
+      "arquitect",
+    ];
+    const noisyTerms = [
+      "apps de inteligencia artificial",
+      "videojuego",
+      "futbol",
+      "politica",
+      "bolsa",
+    ];
+
+    const seenKeys = new Set<string>();
+    const scored: Array<{ item: WebDesignResult; score: number }> = [];
+
+    for (const item of all) {
+      const key = item.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .slice(0, 60);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      const hay = stripAccents(`${item.title} ${item.snippet} ${item.publisher}`);
+
+      if (noisyTerms.some((bad) => hay.includes(bad))) continue;
+
+      let score = 0;
+      for (const term of designTerms) {
+        if (hay.includes(term)) score += 2;
+      }
+      if (item.snippet.length > item.title.length + 25) score += 3;
+      if (
+        /(elmueble|interiores|arquitecturaydiseno|hola|adspain|revistaad|micasa|idealista|fotocasa|elle|houzz|westwing|leroy|ikea)/i.test(
+          `${item.publisher} ${item.url}`,
+        )
+      ) {
+        score += 4;
+      }
+      if (score >= 4) {
+        scored.push({ item, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return {
+      results: scored.slice(0, 6).map((s) => s.item),
+      queries,
+    };
+  }
+
+  const CURATED_INTERIOR_DESIGN_PLAYBOOK = `CRITERIOS PROFESIONALES DE INTERIORISMO Y ZONIFICACIÓN:
+- Planta en L: divide el espacio en 2 zonas claras aprovechando el ángulo de la L (brazo principal para pieza protagonista como sofá/cama; brazo secundario o rincón interior para comedor compacto, rincón lectura con butaca+lámpara de pie, o escritorio perpendicular a la luz). Usa las paredes interiores de la L (con wallIndex) para aparadores estrechos, estanterías o cuadros sin invadir el giro de paso.
+- Estancias compactas (<11 m²) o estrechas: paleta luminosa reflectante (#F6F3EC, #EFECE5, #E9E2D4), muebles de fondo contenido (≤85 cm), circulación limpia en un solo eje de 75-90 cm, y cuadros verticales para elevar visualmente el techo.
+- Paleta 60-30-10 y estilos: 60% base neutra cálida (lino, arena, blanco roto, greige), 30% madera natural (roble/nogal) y textiles piedra/crudo, 10% acento (verde salvia #9AA89B, terracota #B77457, azul petróleo #4F6A7A, grafito #2F3130). Domina Nórdico cálido, Japandi, Mediterráneo minimalista y Contemporáneo orgánico.
+- Iluminación en 3 capas y arte mural: respeta la luz natural (no bloquees ventanas con muebles altos), añade lámpara de pie/ambiente en esquina, y coloca cuadros cubriendo ~2/3 del ancho del mueble inferior (centro a 145-150 cm; dípticos/trípticos con 8-12 cm entre marcos).
+- Ergonomía: paso libre ≥65-80 cm, mesa de centro a 40-50 cm del sofá, alfombra que recoja las patas delanteras del sofá/cama, escritorio idealmente perpendicular a la ventana.`;
+
+  // Server-side Gemini interior design chatbot with live Internet design search & structured floorplan actions
   app.post("/api/ai/chat", async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
@@ -1211,6 +1798,7 @@ async function startServer() {
       }))
       .filter((m: { content: string }) => m.content.length > 0);
 
+    const roomBrief = buildArchitecturalRoomBrief(req.body?.roomContext);
     const roomContextJson = JSON.stringify(req.body?.roomContext ?? {}).slice(
       0,
       4500,
@@ -1232,32 +1820,70 @@ async function startServer() {
       .join("\n")
       .slice(0, 3600);
 
-    const systemInstruction = `Eres un interiorista experto en diseño nórdico/mediterráneo en Nordik Studio AR. Responde SIEMPRE en JSON válido y en español conciso (2-3 frases en "reply").
+    const enableWebSearch = shouldEnableWebSearch(
+      rawMessage,
+      req.body?.useWebSearch,
+    );
+
+    let webResults: WebDesignResult[] = [];
+    let searchQueries: string[] = [];
+    if (enableWebSearch) {
+      const liveSearch = await searchInteriorDesignWeb(
+        req.body?.roomContext,
+        rawMessage,
+      );
+      webResults = liveSearch.results;
+      searchQueries = liveSearch.queries;
+    }
+
+    const webResearchBlock =
+      webResults.length > 0
+        ? `\nRESULTADOS REALES BUSCADOS EN INTERNET PARA ESTA ESTANCIA (consultas: ${searchQueries.join(" | ")}):\n${webResults
+            .map(
+              (r, i) =>
+                `${i + 1}. [${r.publisher}] ${r.title}\n   Extracto: ${r.snippet}`,
+            )
+            .join("\n")}\n\nINSTRUCCIÓN DE SÍNTESIS WEB: Inspírate en estas referencias reales de interiorismo y adáptalas con rigor a las medidas exactas, la forma de planta y la disposición de paredes de esta habitación. Incluye 2-4 ideas concretas y aplicables en "designIdeas" y tradúcelas a piezas colocables en "actions".`
+        : "";
+
+    const systemInstruction = `Eres un arquitecto interiorista senior en Nordik Studio AR. Responde SIEMPRE en JSON válido y en español conciso y práctico (2-4 frases en "reply").
+
+${CURATED_INTERIOR_DESIGN_PLAYBOOK}
+
+RESUMEN ARQUITECTÓNICO DE LA ESTANCIA:
+${roomBrief}${webResearchBlock}
 
 COORDENADAS 3D (cm):
 - Centro (0,0). -X=Oeste, +X=Este, -Z=Norte(fondo), +Z=Sur(frente).
-- rotationDeg: 0=mira Sur(+Z), 180=mira Norte(-Z), 90=mira Este(+X), 270=mira Oeste(-X).
-- Coloca los muebles SIEMPRE dentro de floorPolygonCm (respeta recortes en L) dejando ≥20cm a paredes y paso libre.
-- Cuadros/ventanas/puertas/radiadores en pared: wall="north"|"south"|"west"|"east", offsetXCm dentro de wallSpansCm, centerYCm (cuadro 145, ventana 145, puerta 102, radiador 44).
+- rotationDeg: 0=mira Sur(+Z, respaldo al Norte), 180=mira Norte(-Z, respaldo al Sur), 90=mira Este(+X, respaldo al Oeste), 270=mira Oeste(-X, respaldo al Este).
+- Cuadros/ventanas/puertas/radiadores en pared: wall="north"|"south"|"west"|"east" (y wallIndex opcional de "walls" para paredes interiores de habitaciones en L), offsetXCm dentro del largo de esa pared, centerYCm (cuadro 145, ventana 145, puerta 102, radiador 44).
+
+DISTRIBUCIÓN ÓPTIMA Y CERO SOLAPAMIENTOS (OBLIGATORIO):
+- Calcula las coordenadas exactas considerando el tamaño completo (widthCm×depthCm rotado) para que TODAS las esquinas queden dentro de floorPolygonCm (nunca sobre paredes ni en el recorte de una L).
+- NUNCA superpongas muebles entre sí ni con existingFurniture ni con columnas/tabiques de existingArchitecture (deja ≥10cm entre piezas y ≥60cm de paso).
+- NUNCA bloquees puertas o ventanales (deja ≥80cm libres frente a puertas/balconeras).
+- Pega sofás, camas, aparadores y estanterías mirando hacia el interior a 5-8cm de la pared libre más adecuada (ej. sofá contra pared Norte con zCm = minZ + depthCm/2 + 6 y rotationDeg = 0).
+- Coloca mesas de centro a ~45cm delante del sofá, alfombras centradas bajo zona de sofá/cama, y lámparas/plantas en esquinas o flanqueando muebles grandes.
+- No superpongas cuadros con ventanas, puertas ni con otros cuadros en la misma pared.
 
 REGLAS:
 - Usa productos del catálogo abajo con su "catalogId" exacto cuando encajen; si no, crea piezas realistas con retailer "Estudio".
-- autoApply=true si pide añadir, poner, colocar, amueblar, pintar o quitar; autoApply=false si solo pide ideas/propuestas (rellena igualmente "actions" para aplicar con 1 clic).
+- autoApply=true si pide añadir, poner, colocar, amueblar, pintar, quitar o aplicar directamente; autoApply=false si solo pide buscar ideas/propuestas/inspiración (rellena igualmente "actions" listas para aplicar con 1 clic).
 - Para quitar un elemento concreto usa remove_item con su targetType y targetId exacto.
 
 FORMATO JSON EXACTO:
-{"reply":"string","autoApply":boolean,"summary":"string","actions":[...]}
+{"reply":"string","autoApply":boolean,"summary":"string","designIdeas":["idea breve 1","idea breve 2"],"actions":[...]}
 Tipos de acción en "actions" (cada una con "type" y "label"):
 - add_furniture: {type,label,catalogId?,name,series,retailer("IKEA"|"Leroy Merlin"|"Estudio"),category("sofa"|"table"|"sideboard"|"bookshelf"|"bed"|"chair"|"lamp"|"plant"|"rug"),widthCm,depthCm,heightCm,xCm,zCm,rotationDeg,colorHex,priceEur}
 - add_frame: {type,label,catalogId?,name,wall,widthCm,heightCm,offsetXCm,centerYCm,finish("oak"|"black"|"white"|"walnut"|"gold"),motif("bauhaus"|"horizon"|"botanical"|"arches"|"monochrome"|"nordic-grid"),hasMat,priceEur}
-- add_architecture: {type,label,archKind("window"|"french-window"|"radiator"|"door"|"column"|"round-column"|"partition"|"outlet"),name,wall?,widthCm,depthCm,heightCm,offsetXCm?,centerYCm?,xCm?,zCm?,rotationDeg?,colorHex?}
+- add_architecture: {type,label,archKind("window"|"french-window"|"radiator"|"door"|"column"|"round-column"|"partition"|"outlet"),name,wall?,wallIndex?,widthCm,depthCm,heightCm,offsetXCm?,centerYCm?,xCm?,zCm?,rotationDeg?,colorHex?}
 - paint_wall: {type,label,wallTarget("north"|"south"|"west"|"east"|"all"),colorHex}
 - set_floor_tone: {type,label,floorTone("oak-natural"|"oak-light"|"ash-grey")}
 - remove_item: {type,label,targetType("furniture"|"frame"|"architecture"),targetId}
 - clear_furniture: {type,label}
 - clear_frames: {type,label,wall?}
 
-ESTANCIA ACTUAL:
+DATOS COMPLETOS DE LA ESTANCIA (JSON):
 ${roomContextJson}
 
 CATÁLOGO (id|tipo|nombre|tienda|medidas|color/acabado|precio):
@@ -1297,23 +1923,9 @@ ${catalogLines}`;
         typeof interaction.output_text === "string"
           ? interaction.output_text.trim()
           : "";
-      if (!rawText) {
-        res.status(502).json({
-          error: "El asistente de IA devolvió una respuesta vacía. Inténtalo de nuevo.",
-        });
-        return;
-      }
+      const parsed = rawText ? extractJsonObjectFromText(rawText) : null;
 
-      const jsonText = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/\s*```$/i, "")
-        .trim();
-
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(jsonText) as Record<string, unknown>;
-      } catch {
+      if (!parsed) {
         res.status(502).json({
           error:
             "No se pudo interpretar la respuesta estructurada de la IA. Inténtalo de nuevo.",
@@ -1333,12 +1945,27 @@ ${catalogLines}`;
           : actions.length > 0
             ? `${actions.length} cambios propuestos para la estancia`
             : "";
+      const designIdeas = Array.isArray(parsed.designIdeas)
+        ? parsed.designIdeas
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => item.trim().slice(0, 220))
+            .filter((item) => item.length > 0)
+            .slice(0, 4)
+        : [];
+      const sources: GroundedSource[] = webResults.slice(0, 5).map((r) => ({
+        url: r.url,
+        title: `${r.title.slice(0, 72)}${r.title.length > 72 ? "…" : ""}`,
+      }));
 
       res.json({
         reply,
         autoApply,
         summary,
         actions,
+        designIdeas,
+        sources,
+        searchQueries,
+        usedWebSearch: sources.length > 0,
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

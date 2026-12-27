@@ -6,13 +6,13 @@ import {
   parseDecimalCm,
   roundCmValue,
 } from "./DecimalCmInput";
+import { WALL_SHORT_LABELS } from "../data/standards";
 import type {
   BaseboardStyle,
   FloorPointCm,
   LightingPreset,
   RoomConfig,
   RoomShapeType,
-  WallId,
 } from "../types/studio";
 import {
   ROOM_SHAPE_PRESETS,
@@ -41,13 +41,6 @@ const SVG_W = 340;
 const SVG_H = 240;
 const SVG_PAD = 34;
 
-const WALL_DIRECTION_LABEL: Record<WallId, string> = {
-  north: "Norte",
-  south: "Sur",
-  west: "Oeste",
-  east: "Este",
-};
-
 type LWallRole = "totalW" | "totalD" | "shortW" | "shortD" | "cutW" | "cutD";
 
 const L_SHAPE_WALL_ROLES: Partial<Record<RoomShapeType, LWallRole[]>> = {
@@ -63,7 +56,7 @@ function getWallDescriptiveLabel(seg: RoomWallSegment, idx: number): string {
   if (isDiagonal) {
     return `P${idx + 1} · Chaflán`;
   }
-  return `P${idx + 1} · ${WALL_DIRECTION_LABEL[seg.colorWallId]}`;
+  return `P${idx + 1} · ${WALL_SHORT_LABELS[seg.colorWallId]}`;
 }
 
 export function RoomDimensionsPanel({

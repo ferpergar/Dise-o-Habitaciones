@@ -1,5 +1,9 @@
 import * as THREE from "three";
-import { FRAME_FINISHES, getEffectiveFrameDimensions } from "../data/standards";
+import {
+  CM_TO_M,
+  FRAME_FINISHES,
+  getEffectiveFrameDimensions,
+} from "../data/standards";
 import type {
   ArchitecturalElement,
   FurnitureItem,
@@ -11,8 +15,6 @@ import {
   resolveWallSegmentIndex,
 } from "../utils/roomGeometry";
 import { createArtworkTexture, createWoolRugTexture } from "./proceduralTextures";
-
-const CM_TO_M = 0.01;
 
 function addContactShadow(
   group: THREE.Group,

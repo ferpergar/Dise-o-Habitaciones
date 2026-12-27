@@ -1,0 +1,933 @@
+import type {
+  ArchitecturalElement,
+  FloorPointCm,
+  FurnitureCategory,
+  FurnitureItem,
+  RoomConfig,
+  WallFrameItem,
+  WallId,
+} from "../types/studio";
+import {
+  computePolygonBoundsCm,
+  getRoomFloorPolygonCm,
+  getRoomWallOptions,
+  getRoomWallSegments,
+  getWallMountAnchor,
+  isPointInPolygonCm,
+  resolveWallSegmentIndex,
+  type RoomWallSegment,
+} from "./roomGeometry";
+
+interface Point2D {
+  x: number;
+  z: number;
+}
+
+export interface OrientedBox2D {
+  xCm: number;
+  zCm: number;
+  widthCm: number;
+  depthCm: number;
+  rotationDeg: number;
+  /** True when the obstacle is a soft doorway/walkway clearance rather than a solid object */
+  softZone?: boolean;
+}
+
+const DEG_TO_RAD = Math.PI / 180;
+const WALL_BACKED_CATEGORIES = new Set<FurnitureCategory>([
+  "sofa",
+  "bed",
+  "sideboard",
+  "bookshelf",
+]);
+const CORNER_ACCENT_CATEGORIES = new Set<FurnitureCategory>(["lamp", "plant"]);
+
+function normalizeAngleDeg(deg: number): number {
+  const n = ((Math.round(deg * 10) / 10) % 360 + 360) % 360;
+  return n === 360 ? 0 : n;
+}
+
+function roundHalfCm(v: number): number {
+  return Math.round(v * 2) / 2;
+}
+
+/**
+ * Computes the 4 exact world XZ corners of a box matching Three.js `rotation.y = degToRad(rotationDeg)`.
+ * Local +Z maps to (sin(rad), cos(rad)) and local +X maps to (cos(rad), -sin(rad)).
+ */
+export function getObbCorners(box: OrientedBox2D, padCm = 0): Point2D[] {
+  const rad = box.rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  // Local +X unit vector in XZ
+  const ux = cos;
+  const uz = -sin;
+  // Local +Z unit vector in XZ
+  const vx = sin;
+  const vz = cos;
+
+  const hw = box.widthCm * 0.5 + padCm;
+  const hd = box.depthCm * 0.5 + padCm;
+
+  return [
+    { x: box.xCm - ux * hw - vx * hd, z: box.zCm - uz * hw - vz * hd },
+    { x: box.xCm + ux * hw - vx * hd, z: box.zCm + uz * hw - vz * hd },
+    { x: box.xCm + ux * hw + vx * hd, z: box.zCm + uz * hw + vz * hd },
+    { x: box.xCm - ux * hw + vx * hd, z: box.zCm - uz * hw + vz * hd },
+  ];
+}
+
+function pointToSegmentDistanceSq(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-6) {
+    return (px - ax) ** 2 + (pz - az) ** 2;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq));
+  const cx = ax + t * dx;
+  const cz = az + t * dz;
+  return (px - cx) ** 2 + (pz - cz) ** 2;
+}
+
+function cross2D(ax: number, az: number, bx: number, bz: number): number {
+  return ax * bz - az * bx;
+}
+
+function segmentsIntersect(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  d: Point2D,
+): boolean {
+  const rX = b.x - a.x;
+  const rZ = b.z - a.z;
+  const sX = d.x - c.x;
+  const sZ = d.z - c.z;
+  const denom = cross2D(rX, rZ, sX, sZ);
+  const qpx = c.x - a.x;
+  const qpz = c.z - a.z;
+
+  if (Math.abs(denom) < 1e-6) {
+    // Collinear check
+    if (Math.abs(cross2D(qpx, qpz, rX, rZ)) > 1e-4) return false;
+    const minAX = Math.min(a.x, b.x) - 1e-3;
+    const maxAX = Math.max(a.x, b.x) + 1e-3;
+    const minAZ = Math.min(a.z, b.z) - 1e-3;
+    const maxAZ = Math.max(a.z, b.z) + 1e-3;
+    const overlapX = Math.max(c.x, d.x) >= minAX && Math.min(c.x, d.x) <= maxAX;
+    const overlapZ = Math.max(c.z, d.z) >= minAZ && Math.min(c.z, d.z) <= maxAZ;
+    return overlapX && overlapZ;
+  }
+
+  const t = cross2D(qpx, qpz, sX, sZ) / denom;
+  const u = cross2D(qpx, qpz, rX, rZ) / denom;
+  return t >= -1e-4 && t <= 1 + 1e-4 && u >= -1e-4 && u <= 1 + 1e-4;
+}
+
+/**
+ * Exact 2D Separating Axis Theorem (SAT) overlap test between two oriented boxes.
+ */
+export function obbsOverlap(
+  a: OrientedBox2D,
+  b: OrientedBox2D,
+  minGapCm = 0,
+): boolean {
+  const halfGap = minGapCm * 0.5;
+  // Fast bounding-circle rejection
+  const rA = Math.hypot(a.widthCm * 0.5 + halfGap, a.depthCm * 0.5 + halfGap);
+  const rB = Math.hypot(b.widthCm * 0.5 + halfGap, b.depthCm * 0.5 + halfGap);
+  const dx = a.xCm - b.xCm;
+  const dz = a.zCm - b.zCm;
+  if (dx * dx + dz * dz >= (rA + rB) * (rA + rB)) {
+    return false;
+  }
+
+  const cornersA = getObbCorners(a, halfGap);
+  const cornersB = getObbCorners(b, halfGap);
+
+  const testAxesFrom = (corners: Point2D[]): boolean => {
+    for (let i = 0; i < 2; i++) {
+      const p1 = corners[i];
+      const p2 = corners[i + 1];
+      const ax = p2.x - p1.x;
+      const az = p2.z - p1.z;
+      const len = Math.hypot(ax, az);
+      if (len < 1e-6) continue;
+      const nx = -az / len;
+      const nz = ax / len;
+
+      let minA = Infinity;
+      let maxA = -Infinity;
+      for (const c of cornersA) {
+        const proj = c.x * nx + c.z * nz;
+        if (proj < minA) minA = proj;
+        if (proj > maxA) maxA = proj;
+      }
+
+      let minB = Infinity;
+      let maxB = -Infinity;
+      for (const c of cornersB) {
+        const proj = c.x * nx + c.z * nz;
+        if (proj < minB) minB = proj;
+        if (proj > maxB) maxB = proj;
+      }
+
+      if (maxA <= minB + 1e-3 || maxB <= minA + 1e-3) {
+        return false; // Separating axis found -> no overlap
+      }
+    }
+    return true;
+  };
+
+  return testAxesFrom(cornersA) && testAxesFrom(cornersB);
+}
+
+/**
+ * Verifies an oriented furniture/element box is 100% inside the room polygon
+ * with at least `wallClearanceCm` distance from every wall segment (including concave L-corners).
+ */
+export function isObbStrictlyInsideRoom(
+  box: OrientedBox2D,
+  polygon: FloorPointCm[],
+  segments: RoomWallSegment[],
+  wallClearanceCm: number,
+): boolean {
+  if (polygon.length < 3) return true;
+
+  // 1. Center must be strictly inside
+  if (!isPointInPolygonCm(box.xCm, box.zCm, polygon)) return false;
+
+  const corners = getObbCorners(box, 0);
+
+  // 2. All 4 corners and all 4 edge midpoints must be strictly inside the polygon
+  for (let i = 0; i < 4; i++) {
+    const c1 = corners[i];
+    const c2 = corners[(i + 1) % 4];
+    if (!isPointInPolygonCm(c1.x, c1.z, polygon)) return false;
+    if (!isPointInPolygonCm((c1.x + c2.x) * 0.5, (c1.z + c2.z) * 0.5, polygon)) {
+      return false;
+    }
+  }
+
+  // 3. No OBB edge may cross any room wall segment (prevents spanning across concave L-notches)
+  //    AND no room corner may lie strictly inside the OBB
+  const minClearSq = wallClearanceCm * wallClearanceCm;
+  for (const seg of segments) {
+    const segA: Point2D = { x: seg.a.xCm, z: seg.a.zCm };
+    const segB: Point2D = { x: seg.b.xCm, z: seg.b.zCm };
+
+    for (let i = 0; i < 4; i++) {
+      const c1 = corners[i];
+      const c2 = corners[(i + 1) % 4];
+
+      if (segmentsIntersect(c1, c2, segA, segB)) {
+        return false;
+      }
+
+      // Check clearance from OBB corner to wall segment
+      if (
+        pointToSegmentDistanceSq(c1.x, c1.z, segA.x, segA.z, segB.x, segB.z) <
+        minClearSq
+      ) {
+        return false;
+      }
+
+      // Check clearance from wall vertex (especially concave inner L-corners!) to OBB edge
+      if (
+        pointToSegmentDistanceSq(segA.x, segA.z, c1.x, c1.z, c2.x, c2.z) <
+        minClearSq
+      ) {
+        return false;
+      }
+    }
+  }
+
+  // 4. Also reject if any polygon vertex falls inside the OBB
+  const rad = -box.rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const hw = box.widthCm * 0.5 + wallClearanceCm;
+  const hd = box.depthCm * 0.5 + wallClearanceCm;
+  for (const v of polygon) {
+    const dx = v.xCm - box.xCm;
+    const dz = v.zCm - box.zCm;
+    const lx = dx * cos + dz * sin;
+    const lz = -dx * sin + dz * cos;
+    if (Math.abs(lx) < hw - 0.1 && Math.abs(lz) < hd - 0.1) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Computes minimum distance from any corner of the OBB to the room perimeter.
+ */
+function minDistanceToWalls(
+  box: OrientedBox2D,
+  segments: RoomWallSegment[],
+): number {
+  const corners = getObbCorners(box, 0);
+  let bestSq = Infinity;
+  for (const c of corners) {
+    for (const seg of segments) {
+      const dSq = pointToSegmentDistanceSq(
+        c.x,
+        c.z,
+        seg.a.xCm,
+        seg.a.zCm,
+        seg.b.xCm,
+        seg.b.zCm,
+      );
+      if (dSq < bestSq) bestSq = dSq;
+    }
+  }
+  return Math.sqrt(bestSq);
+}
+
+/**
+ * Builds floor obstacle boxes from existing furniture & architectural elements.
+ * - `solidObstacles`: solid furniture + floor architectural elements (columns, partitions)
+ * - `rugObstacles`: existing rugs (so new rugs don't stack on other rugs)
+ * - `doorZones`: soft clearance zones in front of doors & french-windows
+ */
+export function buildFloorObstacleContext(
+  room: RoomConfig,
+  furniture: FurnitureItem[],
+  architecture: ArchitecturalElement[],
+): {
+  solidObstacles: OrientedBox2D[];
+  rugObstacles: OrientedBox2D[];
+  doorZones: OrientedBox2D[];
+} {
+  const solidObstacles: OrientedBox2D[] = [];
+  const rugObstacles: OrientedBox2D[] = [];
+  const doorZones: OrientedBox2D[] = [];
+
+  for (const f of furniture) {
+    const box: OrientedBox2D = {
+      xCm: f.xCm,
+      zCm: f.zCm,
+      widthCm: f.widthCm,
+      depthCm: f.depthCm,
+      rotationDeg: f.rotationDeg,
+    };
+    if (f.category === "rug") {
+      rugObstacles.push(box);
+    } else {
+      solidObstacles.push(box);
+    }
+  }
+
+  for (const a of architecture) {
+    if (a.placement === "floor") {
+      solidObstacles.push({
+        xCm: a.xCm,
+        zCm: a.zCm,
+        widthCm: a.widthCm,
+        depthCm: a.depthCm,
+        rotationDeg: a.rotationDeg,
+      });
+    } else if (a.kind === "door" || a.kind === "french-window") {
+      const wall = a.wall ?? "north";
+      const wallIdx = resolveWallSegmentIndex(room, wall, a.wallIndex);
+      const anchor = getWallMountAnchor(room, wall, wallIdx);
+      const clearanceDepth = a.kind === "door" ? 82 : 70;
+      const cx =
+        anchor.anchorXCm +
+        anchor.rightX * a.offsetXCm +
+        anchor.inwardX * (clearanceDepth * 0.5);
+      const cz =
+        anchor.anchorZCm +
+        anchor.rightZ * a.offsetXCm +
+        anchor.inwardZ * (clearanceDepth * 0.5);
+      doorZones.push({
+        xCm: cx,
+        zCm: cz,
+        widthCm: a.widthCm + 16,
+        depthCm: clearanceDepth,
+        rotationDeg: normalizeAngleDeg((anchor.rotY * 180) / Math.PI),
+        softZone: true,
+      });
+    }
+  }
+
+  return { solidObstacles, rugObstacles, doorZones };
+}
+
+export interface FurniturePlacementRequest {
+  category: FurnitureCategory;
+  widthCm: number;
+  depthCm: number;
+  preferredXCm: number;
+  preferredZCm: number;
+  preferredRotationDeg: number;
+}
+
+export interface SolvedFloorPlacement {
+  xCm: number;
+  zCm: number;
+  widthCm: number;
+  depthCm: number;
+  rotationDeg: number;
+}
+
+export function getFurniturePlacementPriority(
+  category: FurnitureCategory,
+): number {
+  switch (category) {
+    case "rug":
+      return 0;
+    case "bed":
+      return 1;
+    case "sofa":
+      return 2;
+    case "sideboard":
+      return 3;
+    case "bookshelf":
+      return 4;
+    case "table":
+      return 5;
+    case "chair":
+      return 6;
+    case "lamp":
+      return 7;
+    case "plant":
+      return 8;
+    default:
+      return 9;
+  }
+}
+
+/**
+ * Finds the most optimal, 100% collision-free and wall-safe placement for a furniture piece
+ * inside any rectangular, L-shaped, chamfered, alcove, or custom room polygon.
+ */
+export function findOptimalFurniturePlacement(
+  room: RoomConfig,
+  req: FurniturePlacementRequest,
+  existingFurniture: FurnitureItem[],
+  existingArchitecture: ArchitecturalElement[],
+): SolvedFloorPlacement | null {
+  const polygon = getRoomFloorPolygonCm(room);
+  const segments = getRoomWallSegments(room);
+  const bounds = computePolygonBoundsCm(polygon);
+  const { solidObstacles, rugObstacles, doorZones } = buildFloorObstacleContext(
+    room,
+    existingFurniture,
+    existingArchitecture,
+  );
+
+  const isRug = req.category === "rug";
+  const isWallBacked = WALL_BACKED_CATEGORIES.has(req.category);
+  const isCornerAccent = CORNER_ACCENT_CATEGORIES.has(req.category);
+
+  // Wall clearance clears the 1.6 cm baseboard + crisp visual breathing room
+  const wallClearanceCm = isRug ? 8 : isWallBacked ? 4.5 : isCornerAccent ? 5 : 8;
+  // Minimum separation between solid furniture / columns
+  const minSolidGapCm = isRug ? 0 : isCornerAccent ? 6 : 10;
+
+  // Rugs cannot overlap walls, structural columns/partitions, or other rugs,
+  // but CAN sit naturally underneath sofas/tables/chairs/beds.
+  const floorArchObstacles = existingArchitecture
+    .filter((a) => a.placement === "floor")
+    .map<OrientedBox2D>((a) => ({
+      xCm: a.xCm,
+      zCm: a.zCm,
+      widthCm: a.widthCm,
+      depthCm: a.depthCm,
+      rotationDeg: a.rotationDeg,
+    }));
+
+  const hardObstacles = isRug
+    ? [...rugObstacles, ...floorArchObstacles]
+    : solidObstacles;
+
+  const isHardValid = (candidate: OrientedBox2D): boolean => {
+    if (!isObbStrictlyInsideRoom(candidate, polygon, segments, wallClearanceCm)) {
+      return false;
+    }
+    for (const obs of hardObstacles) {
+      if (obbsOverlap(candidate, obs, minSolidGapCm)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const blocksAnyDoor = (candidate: OrientedBox2D): boolean => {
+    if (isRug) return false;
+    for (const dz of doorZones) {
+      if (obbsOverlap(candidate, dz, 0)) return true;
+    }
+    return false;
+  };
+
+  // Compute nearest sofa for small coffee table synergy scoring
+  const nearestSofa =
+    req.category === "table" && req.widthCm <= 140
+      ? existingFurniture.find((f) => f.category === "sofa")
+      : undefined;
+
+  const scoreCandidate = (
+    cand: OrientedBox2D,
+    prefRot: number,
+    wallAlignedSeg?: RoomWallSegment,
+  ): number => {
+    const distFromPreferred = Math.hypot(
+      cand.xCm - req.preferredXCm,
+      cand.zCm - req.preferredZCm,
+    );
+    let score = -distFromPreferred * 1.15;
+
+    // Slight preference for keeping AI's intended orientation
+    const rotDiff = Math.min(
+      Math.abs(cand.rotationDeg - prefRot),
+      360 - Math.abs(cand.rotationDeg - prefRot),
+    );
+    score -= rotDiff * 0.12;
+
+    // Strong penalty for obstructing doors or french windows
+    if (blocksAnyDoor(cand)) {
+      score -= 420;
+    }
+
+    // Check back-to-wall alignment for wall-backed furniture (sofas, beds, sideboards, bookshelves)
+    const wallDist = minDistanceToWalls(cand, segments);
+    if (isWallBacked) {
+      if (wallAlignedSeg) {
+        score += 55;
+        // Prefer longer walls for big sofas/beds
+        score += Math.min(40, wallAlignedSeg.lengthCm * 0.08);
+      } else if (wallDist <= 18) {
+        score += 24;
+      }
+      // Bonus when the front (+Z) faces into open interior space
+      const rad = cand.rotationDeg * DEG_TO_RAD;
+      const frontX = cand.xCm + Math.sin(rad) * (cand.depthCm * 0.5 + 48);
+      const frontZ = cand.zCm + Math.cos(rad) * (cand.depthCm * 0.5 + 48);
+      if (isPointInPolygonCm(frontX, frontZ, polygon)) {
+        score += 40;
+      } else {
+        score -= 120;
+      }
+    } else if (isCornerAccent) {
+      // Lamps and plants look best tucked near walls/corners rather than floating mid-room
+      if (wallDist <= 28) score += 28;
+    } else if (req.category === "table") {
+      // Freestanding tables benefit from comfortable circulation around them
+      if (wallDist >= 30) score += 22;
+      if (nearestSofa) {
+        const sRad = nearestSofa.rotationDeg * DEG_TO_RAD;
+        const idealX =
+          nearestSofa.xCm +
+          Math.sin(sRad) * (nearestSofa.depthCm * 0.5 + cand.depthCm * 0.5 + 42);
+        const idealZ =
+          nearestSofa.zCm +
+          Math.cos(sRad) * (nearestSofa.depthCm * 0.5 + cand.depthCm * 0.5 + 42);
+        const coffeeDist = Math.hypot(cand.xCm - idealX, cand.zCm - idealZ);
+        score -= coffeeDist * 0.35;
+      }
+    }
+
+    return score;
+  };
+
+  const searchForDimensions = (
+    wCm: number,
+    dCm: number,
+  ): SolvedFloorPlacement | null => {
+    const prefRot = normalizeAngleDeg(req.preferredRotationDeg);
+
+    // 1. Fast path: AI's exact suggestion is already 100% valid AND doesn't block a door
+    const direct: OrientedBox2D = {
+      xCm: roundHalfCm(req.preferredXCm),
+      zCm: roundHalfCm(req.preferredZCm),
+      widthCm: wCm,
+      depthCm: dCm,
+      rotationDeg: prefRot,
+    };
+    if (isHardValid(direct) && !blocksAnyDoor(direct)) {
+      return {
+        xCm: direct.xCm,
+        zCm: direct.zCm,
+        widthCm: wCm,
+        depthCm: dCm,
+        rotationDeg: direct.rotationDeg,
+      };
+    }
+
+    let bestCand: OrientedBox2D | null = null;
+    let bestScore = -Infinity;
+
+    const consider = (cand: OrientedBox2D, wallSeg?: RoomWallSegment) => {
+      if (!isHardValid(cand)) return;
+      const sc = scoreCandidate(cand, prefRot, wallSeg);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestCand = cand;
+      }
+    };
+
+    // 2. Wall-hugged inward-facing candidates along EVERY wall segment (works for L-rooms & chamfers!)
+    if (isWallBacked || isCornerAccent) {
+      const inset = dCm * 0.5 + wallClearanceCm + 0.5;
+      for (const seg of segments) {
+        const usableSpan = seg.lengthCm - wCm - wallClearanceCm * 2;
+        if (usableSpan < 0) continue;
+        const rotDeg = normalizeAngleDeg(
+          (Math.atan2(seg.inwardX, seg.inwardZ) * 180) / Math.PI,
+        );
+        const midX = (seg.a.xCm + seg.b.xCm) * 0.5;
+        const midZ = (seg.a.zCm + seg.b.zCm) * 0.5;
+        const steps = Math.max(1, Math.min(18, Math.ceil(usableSpan / 18)));
+
+        for (let s = 0; s <= steps; s++) {
+          const frac = steps === 0 ? 0 : s / steps - 0.5;
+          const along = frac * usableSpan;
+          const cx = roundHalfCm(midX + seg.tx * along + seg.inwardX * inset);
+          const cz = roundHalfCm(midZ + seg.tz * along + seg.inwardZ * inset);
+          consider(
+            {
+              xCm: cx,
+              zCm: cz,
+              widthCm: wCm,
+              depthCm: dCm,
+              rotationDeg: rotDeg,
+            },
+            seg,
+          );
+        }
+      }
+    }
+
+    // Build deduplicated orthogonal + preferred candidate rotations
+    const candidateRots = Array.from(
+      new Set([
+        prefRot,
+        0,
+        90,
+        180,
+        270,
+        ...segments.map((s) =>
+          normalizeAngleDeg((Math.atan2(s.inwardX, s.inwardZ) * 180) / Math.PI),
+        ),
+      ]),
+    );
+
+    // 3. Concentric ring refinement around AI's preferred coordinates (preserves layout intent!)
+    const ringRadii = [8, 16, 26, 38, 52, 68, 86, 108];
+    const ringAngles = 16;
+    for (const r of ringRadii) {
+      for (let k = 0; k < ringAngles; k++) {
+        const theta = (k / ringAngles) * Math.PI * 2;
+        const cx = roundHalfCm(req.preferredXCm + Math.cos(theta) * r);
+        const cz = roundHalfCm(req.preferredZCm + Math.sin(theta) * r);
+        if (!isPointInPolygonCm(cx, cz, polygon)) continue;
+
+        for (const rot of candidateRots.slice(0, 5)) {
+          consider({
+            xCm: cx,
+            zCm: cz,
+            widthCm: wCm,
+            depthCm: dCm,
+            rotationDeg: rot,
+          });
+        }
+      }
+    }
+
+    // 4. Full room interior grid search (guarantees finding open space in another arm of an L-room!)
+    const gridStep = Math.max(
+      16,
+      Math.min(28, Math.round(Math.max(bounds.widthCm, bounds.depthCm) / 18)),
+    );
+    for (
+      let gx = Math.ceil(bounds.minX + wallClearanceCm);
+      gx <= bounds.maxX - wallClearanceCm;
+      gx += gridStep
+    ) {
+      for (
+        let gz = Math.ceil(bounds.minZ + wallClearanceCm);
+        gz <= bounds.maxZ - wallClearanceCm;
+        gz += gridStep
+      ) {
+        if (!isPointInPolygonCm(gx, gz, polygon)) continue;
+        for (const rot of candidateRots.slice(0, 5)) {
+          consider({
+            xCm: gx,
+            zCm: gz,
+            widthCm: wCm,
+            depthCm: dCm,
+            rotationDeg: rot,
+          });
+        }
+      }
+    }
+
+    if (!bestCand) return null;
+    const found: OrientedBox2D = bestCand;
+    return {
+      xCm: found.xCm,
+      zCm: found.zCm,
+      widthCm: found.widthCm,
+      depthCm: found.depthCm,
+      rotationDeg: found.rotationDeg,
+    };
+  };
+
+  // Try full requested dimensions first; if physically impossible to fit without colliding,
+  // try slight proportional scaling (86%, 74%) before gracefully skipping.
+  const scales = [1, 0.86, 0.74];
+  const minW = req.category === "rug" ? 80 : 25;
+  const minD = req.category === "rug" ? 60 : 20;
+
+  for (const scale of scales) {
+    const wCm = Math.max(minW, Math.round(req.widthCm * scale));
+    const dCm = Math.max(minD, Math.round(req.depthCm * scale));
+    const solved = searchForDimensions(wCm, dCm);
+    if (solved) return solved;
+  }
+
+  return null;
+}
+
+/**
+ * Finds a collision-free, wall-safe floor position for floor architectural elements
+ * (columns, round columns, partition walls).
+ */
+export function findOptimalFloorArchPlacement(
+  room: RoomConfig,
+  widthCm: number,
+  depthCm: number,
+  preferredXCm: number,
+  preferredZCm: number,
+  preferredRotationDeg: number,
+  existingFurniture: FurnitureItem[],
+  existingArchitecture: ArchitecturalElement[],
+): SolvedFloorPlacement | null {
+  const polygon = getRoomFloorPolygonCm(room);
+  const segments = getRoomWallSegments(room);
+  const bounds = computePolygonBoundsCm(polygon);
+  const { solidObstacles } = buildFloorObstacleContext(
+    room,
+    existingFurniture,
+    existingArchitecture,
+  );
+  const rot = normalizeAngleDeg(preferredRotationDeg);
+
+  const isValid = (cand: OrientedBox2D): boolean => {
+    if (!isObbStrictlyInsideRoom(cand, polygon, segments, 2)) return false;
+    for (const obs of solidObstacles) {
+      if (obbsOverlap(cand, obs, 6)) return false;
+    }
+    return true;
+  };
+
+  const direct: OrientedBox2D = {
+    xCm: roundHalfCm(preferredXCm),
+    zCm: roundHalfCm(preferredZCm),
+    widthCm,
+    depthCm,
+    rotationDeg: rot,
+  };
+  if (isValid(direct)) {
+    return {
+      xCm: direct.xCm,
+      zCm: direct.zCm,
+      widthCm,
+      depthCm,
+      rotationDeg: rot,
+    };
+  }
+
+  let best: OrientedBox2D | null = null;
+  let bestDist = Infinity;
+
+  const step = 16;
+  for (let gx = Math.ceil(bounds.minX + 5); gx <= bounds.maxX - 5; gx += step) {
+    for (let gz = Math.ceil(bounds.minZ + 5); gz <= bounds.maxZ - 5; gz += step) {
+      if (!isPointInPolygonCm(gx, gz, polygon)) continue;
+      const cand: OrientedBox2D = {
+        xCm: gx,
+        zCm: gz,
+        widthCm,
+        depthCm,
+        rotationDeg: rot,
+      };
+      if (!isValid(cand)) continue;
+      const dist = Math.hypot(gx - preferredXCm, gz - preferredZCm);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+  }
+
+  if (!best) return null;
+  return {
+    xCm: best.xCm,
+    zCm: best.zCm,
+    widthCm: best.widthCm,
+    depthCm: best.depthCm,
+    rotationDeg: best.rotationDeg,
+  };
+}
+
+interface WallRect2D {
+  offsetXCm: number;
+  centerYCm: number;
+  widthCm: number;
+  heightCm: number;
+}
+
+function wallRectsOverlap(a: WallRect2D, b: WallRect2D, gapCm = 8): boolean {
+  const dx = Math.abs(a.offsetXCm - b.offsetXCm);
+  const dy = Math.abs(a.centerYCm - b.centerYCm);
+  return (
+    dx < (a.widthCm + b.widthCm) * 0.5 + gapCm &&
+    dy < (a.heightCm + b.heightCm) * 0.5 + gapCm
+  );
+}
+
+/**
+ * Finds a collision-free position on a wall for a frame or wall-mounted architectural element
+ * (ensuring it stays inside wall bounds and never overlaps windows, doors, radiators, or other frames).
+ */
+export function findOptimalWallMountPlacement(
+  room: RoomConfig,
+  preferredWall: WallId,
+  preferredWallIndex: number | undefined,
+  itemWidthCm: number,
+  itemHeightCm: number,
+  preferredOffsetXCm: number,
+  preferredCenterYCm: number,
+  lockY: boolean,
+  existingFrames: WallFrameItem[],
+  existingArchitecture: ArchitecturalElement[],
+  allowFallbackWall: boolean,
+): {
+  wall: WallId;
+  wallIndex: number;
+  offsetXCm: number;
+  centerYCm: number;
+} | null {
+  const wallOptions = getRoomWallOptions(room);
+  const primaryIdx = resolveWallSegmentIndex(
+    room,
+    preferredWall,
+    preferredWallIndex,
+  );
+  const orderedOptions = [
+    ...wallOptions.filter((w) => w.index === primaryIdx),
+    ...(allowFallbackWall
+      ? wallOptions.filter((w) => w.index !== primaryIdx)
+      : []),
+  ];
+
+  const minWallMargin = 8;
+
+  for (const opt of orderedOptions) {
+    const halfLimit = opt.lengthCm * 0.5 - itemWidthCm * 0.5 - minWallMargin;
+    if (halfLimit < -2) continue;
+    const clampedHalf = Math.max(0, halfLimit);
+
+    const minY = lockY ? itemHeightCm * 0.5 : Math.max(22, itemHeightCm * 0.5 + 14);
+    const maxY = lockY
+      ? itemHeightCm * 0.5
+      : Math.max(minY, room.heightCm - itemHeightCm * 0.5 - 10);
+    const clampedY = Math.max(minY, Math.min(maxY, Math.round(preferredCenterYCm)));
+
+    // Gather all existing wall-mounted items on THIS exact wall segment
+    const blockers: WallRect2D[] = [];
+    for (const f of existingFrames) {
+      const fIdx = resolveWallSegmentIndex(room, f.wall);
+      if (fIdx !== opt.index) continue;
+      const w =
+        f.orientation === "landscape"
+          ? Math.max(f.widthCm, f.heightCm)
+          : Math.min(f.widthCm, f.heightCm);
+      const h =
+        f.orientation === "landscape"
+          ? Math.min(f.widthCm, f.heightCm)
+          : Math.max(f.widthCm, f.heightCm);
+      blockers.push({
+        offsetXCm: f.offsetXCm,
+        centerYCm: f.centerYCm,
+        widthCm: w,
+        heightCm: h,
+      });
+    }
+    for (const a of existingArchitecture) {
+      if (a.placement !== "wall") continue;
+      const aIdx = resolveWallSegmentIndex(room, a.wall ?? "north", a.wallIndex);
+      if (aIdx !== opt.index) continue;
+      const y =
+        a.kind === "door" || a.kind === "french-window"
+          ? a.heightCm * 0.5
+          : a.centerYCm;
+      blockers.push({
+        offsetXCm: a.offsetXCm,
+        centerYCm: y,
+        widthCm: a.widthCm,
+        heightCm: a.heightCm,
+      });
+    }
+
+    const startOffset = Math.max(
+      -clampedHalf,
+      Math.min(clampedHalf, Math.round(preferredOffsetXCm)),
+    );
+
+    const isFree = (offX: number, cy: number): boolean => {
+      const cand: WallRect2D = {
+        offsetXCm: offX,
+        centerYCm: cy,
+        widthCm: itemWidthCm,
+        heightCm: itemHeightCm,
+      };
+      return blockers.every((b) => !wallRectsOverlap(cand, b, 8));
+    };
+
+    if (isFree(startOffset, clampedY)) {
+      return {
+        wall: opt.wallId,
+        wallIndex: opt.index,
+        offsetXCm: startOffset,
+        centerYCm: clampedY,
+      };
+    }
+
+    // Slide left/right along the wall in 10 cm increments to find the closest collision-free slot
+    const yOffsets = lockY ? [0] : [0, 14, -14, 28, -28];
+    for (const dy of yOffsets) {
+      const testY = Math.max(minY, Math.min(maxY, clampedY + dy));
+      for (let delta = 10; delta <= clampedHalf * 2 + 10; delta += 10) {
+        for (const sign of [1, -1]) {
+          const testX = startOffset + sign * delta;
+          if (testX < -clampedHalf || testX > clampedHalf) continue;
+          if (isFree(testX, testY)) {
+            return {
+              wall: opt.wallId,
+              wallIndex: opt.index,
+              offsetXCm: Math.round(testX),
+              centerYCm: Math.round(testY),
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}

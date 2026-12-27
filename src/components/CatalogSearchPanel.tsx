@@ -10,6 +10,7 @@ import {
   type CatalogProduct,
   type CatalogRetailerFilter,
 } from "../data/catalog";
+import { normalizeSearchText } from "../data/standards";
 import type {
   IkeaSearchItem,
   LeroySearchItem,
@@ -40,13 +41,6 @@ const CATEGORY_LABEL_MAP: Record<CatalogCategoryFilter, string> =
     },
     {} as Record<CatalogCategoryFilter, string>,
   );
-
-function normalizeSearch(value: string): string {
-  return value
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-}
 
 export function CatalogSearchPanel({
   activeRoomName,
@@ -223,7 +217,7 @@ export function CatalogSearchPanel({
 
   // Filtered curated catalog items
   const filteredCatalog = useMemo(() => {
-    const normalizedFilter = normalizeSearch(filterText.trim());
+    const normalizedFilter = normalizeSearchText(filterText.trim());
 
     return CURATED_CATALOG.filter((item) => {
       if (selectedRetailer !== "all" && item.retailer !== selectedRetailer) {
@@ -234,7 +228,7 @@ export function CatalogSearchPanel({
       }
       if (!normalizedFilter) return true;
 
-      const haystack = normalizeSearch(
+      const haystack = normalizeSearchText(
         `${item.name} ${item.series} ${item.retailer} ${CATEGORY_LABEL_MAP[item.category]} ${item.description}`,
       );
       return normalizedFilter
