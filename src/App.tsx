@@ -1598,7 +1598,11 @@ export default function App() {
 
         {/* Collapsible Unified Bottom Control Dock (Compact & Zero Side-Panel Occlusion) */}
         <div
-          className={`fixed z-30 left-0 right-0 md:left-1/2 md:right-auto md:-translate-x-1/2 bottom-[calc(52px+env(safe-area-inset-bottom))] md:bottom-3 w-full md:w-[min(920px,94vw)] transition-transform duration-200 ease-out ${
+          className={`fixed z-30 left-0 right-0 md:left-1/2 md:right-auto md:-translate-x-1/2 bottom-[calc(52px+env(safe-area-inset-bottom))] md:bottom-3 w-full ${
+            roomPanelMode === "settings"
+              ? "md:w-[min(1080px,96vw)]"
+              : "md:w-[min(920px,94vw)]"
+          } transition-all duration-200 ease-out ${
             dockCollapsed
               ? "translate-y-[calc(100%-28px)] md:translate-y-[calc(100%-24px)]"
               : "translate-y-0"
@@ -1625,7 +1629,13 @@ export default function App() {
             </button>
           </div>
 
-          <section className="bg-[#fcfbf8] border-t md:border border-[#dcd6ca] shadow-md px-2.5 md:px-3 py-2 md:py-2.5 space-y-2 max-h-[45dvh] md:max-h-none overflow-y-auto overscroll-contain">
+          <section
+            className={`bg-[#fcfbf8] border-t md:border border-[#dcd6ca] shadow-md px-2.5 md:px-3.5 py-2 md:py-2.5 space-y-2 ${
+              roomPanelMode === "settings"
+                ? "max-h-[64dvh] md:max-h-[66dvh]"
+                : "max-h-[45dvh] md:max-h-none"
+            } overflow-y-auto overscroll-contain`}
+          >
             {/* Compact Multi-Room Selector Bar (1 slim swipeable line on mobile) */}
             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#ece7de]">
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar w-full sm:w-auto">

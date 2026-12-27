@@ -1,11 +1,12 @@
 import { useMemo, useRef, useState } from "react";
-import { Copy, Crosshair, Trash2 } from "lucide-react";
+import { Check, Copy, Crosshair, Trash2 } from "lucide-react";
 import type {
   BaseboardStyle,
   FloorPointCm,
   LightingPreset,
   RoomConfig,
   RoomShapeType,
+  WallId,
 } from "../types/studio";
 import {
   ROOM_SHAPE_PRESETS,
@@ -14,6 +15,7 @@ import {
   computePolygonBoundsCm,
   getRoomFloorPolygonCm,
   getRoomWallSegments,
+  type RoomWallSegment,
 } from "../utils/roomGeometry";
 
 interface RoomDimensionsPanelProps {
@@ -27,9 +29,34 @@ interface RoomDimensionsPanelProps {
   onClose: () => void;
 }
 
-const SVG_W = 248;
-const SVG_H = 166;
-const SVG_PAD = 24;
+const SVG_W = 340;
+const SVG_H = 240;
+const SVG_PAD = 34;
+
+const WALL_DIRECTION_LABEL: Record<WallId, string> = {
+  north: "Norte",
+  south: "Sur",
+  west: "Oeste",
+  east: "Este",
+};
+
+type LWallRole = "totalW" | "totalD" | "shortW" | "shortD" | "cutW" | "cutD";
+
+const L_SHAPE_WALL_ROLES: Partial<Record<RoomShapeType, LWallRole[]>> = {
+  "l-ne": ["shortW", "cutD", "cutW", "shortD", "totalW", "totalD"],
+  "l-nw": ["shortW", "totalD", "totalW", "shortD", "cutW", "cutD"],
+  "l-se": ["totalW", "shortD", "cutW", "cutD", "shortW", "totalD"],
+  "l-sw": ["totalW", "totalD", "shortW", "cutD", "cutW", "shortD"],
+};
+
+function getWallDescriptiveLabel(seg: RoomWallSegment, idx: number): string {
+  const isDiagonal =
+    Math.abs(seg.tx) > 0.2 && Math.abs(seg.tz) > 0.2;
+  if (isDiagonal) {
+    return `P${idx + 1} · Chaflán`;
+  }
+  return `P${idx + 1} · ${WALL_DIRECTION_LABEL[seg.colorWallId]}`;
+}
 
 export function RoomDimensionsPanel({
   roomName,
@@ -44,8 +71,15 @@ export function RoomDimensionsPanel({
   const [selectedVertexIdx, setSelectedVertexIdx] = useState<number | null>(
     null,
   );
+  const [selectedWallIdx, setSelectedWallIdx] = useState<number | null>(null);
+  const [hoveredWallIdx, setHoveredWallIdx] = useState<number | null>(null);
+  const [wallDraft, setWallDraft] = useState<{
+    index: number;
+    value: string;
+  } | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const wallInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const lockedFrameRef = useRef<{
     minX: number;
     minZ: number;
@@ -69,7 +103,7 @@ export function RoomDimensionsPanel({
 
   // Compute SVG transform (locked while dragging so vertices stay glued to pointer)
   const liveFrame = useMemo(() => {
-    const padCm = 60;
+    const padCm = 68;
     const spanX = Math.max(220, bounds.widthCm + padCm * 2);
     const spanZ = Math.max(220, bounds.depthCm + padCm * 2);
     const scale = Math.min(
@@ -109,6 +143,8 @@ export function RoomDimensionsPanel({
 
   const handleSelectShape = (nextShape: RoomShapeType) => {
     setSelectedVertexIdx(null);
+    setSelectedWallIdx(null);
+    setWallDraft(null);
     if (nextShape === "custom") {
       const basePoly = getRoomFloorPolygonCm(room);
       onUpdateRoom({
@@ -172,6 +208,133 @@ export function RoomDimensionsPanel({
     }
   };
 
+  /**
+   * Update the exact length (in cm) of an individual perimeter wall.
+   * Preserves crisp 90° geometry for rectangles and L-shaped rooms, and adjusts
+   * the endpoint along the wall vector for chamfers, alcoves, and custom polygons.
+   */
+  const handleSetWallLength = (segIdx: number, rawCm: number) => {
+    const seg = segments[segIdx];
+    if (!seg || !Number.isFinite(rawCm)) return;
+
+    const targetLen = Math.max(40, Math.min(1200, Math.round(rawCm)));
+    if (targetLen === seg.lengthCm) return;
+
+    // 1. Rectangle: editing North/South updates width, East/West updates depth
+    if (shapeType === "rectangle") {
+      if (seg.colorWallId === "north" || seg.colorWallId === "south") {
+        onUpdateRoom({ widthCm: Math.max(120, Math.min(1200, targetLen)) });
+      } else {
+        onUpdateRoom({ depthCm: Math.max(120, Math.min(1200, targetLen)) });
+      }
+      return;
+    }
+
+    // 2. L-shaped presets: map each of the 6 walls cleanly to its exact orthogonal role
+    const lRoles = L_SHAPE_WALL_ROLES[shapeType];
+    if (lRoles && lRoles.length === segments.length) {
+      const role = lRoles[segIdx];
+      const curW = room.widthCm;
+      const curD = room.depthCm;
+      const curCw = Math.max(
+        40,
+        Math.min(curW - 90, Math.round(room.cutoutWidthCm ?? curW * 0.36)),
+      );
+      const curCd = Math.max(
+        40,
+        Math.min(curD - 90, Math.round(room.cutoutDepthCm ?? curD * 0.36)),
+      );
+
+      if (role === "totalW") {
+        const nextW = Math.max(130, Math.min(1200, targetLen));
+        onUpdateRoom({
+          widthCm: nextW,
+          cutoutWidthCm: Math.max(40, Math.min(curCw, nextW - 90)),
+        });
+        return;
+      }
+      if (role === "totalD") {
+        const nextD = Math.max(130, Math.min(1200, targetLen));
+        onUpdateRoom({
+          depthCm: nextD,
+          cutoutDepthCm: Math.max(40, Math.min(curCd, nextD - 90)),
+        });
+        return;
+      }
+      if (role === "cutW") {
+        const nextCw = Math.max(40, Math.min(1100, targetLen));
+        const nextW = Math.max(curW, nextCw + 90);
+        onUpdateRoom({
+          widthCm: Math.min(1200, nextW),
+          cutoutWidthCm: Math.min(nextCw, Math.min(1200, nextW) - 90),
+        });
+        return;
+      }
+      if (role === "cutD") {
+        const nextCd = Math.max(40, Math.min(1100, targetLen));
+        const nextD = Math.max(curD, nextCd + 90);
+        onUpdateRoom({
+          depthCm: Math.min(1200, nextD),
+          cutoutDepthCm: Math.min(nextCd, Math.min(1200, nextD) - 90),
+        });
+        return;
+      }
+      if (role === "shortW") {
+        const nextShortW = Math.max(90, Math.min(1150, targetLen));
+        if (nextShortW <= curW - 40) {
+          onUpdateRoom({ cutoutWidthCm: curW - nextShortW });
+        } else {
+          const nextW = Math.min(1200, nextShortW + curCw);
+          onUpdateRoom({
+            widthCm: nextW,
+            cutoutWidthCm: Math.max(40, nextW - nextShortW),
+          });
+        }
+        return;
+      }
+      if (role === "shortD") {
+        const nextShortD = Math.max(90, Math.min(1150, targetLen));
+        if (nextShortD <= curD - 40) {
+          onUpdateRoom({ cutoutDepthCm: curD - nextShortD });
+        } else {
+          const nextD = Math.min(1200, nextShortD + curCd);
+          onUpdateRoom({
+            depthCm: nextD,
+            cutoutDepthCm: Math.max(40, nextD - nextShortD),
+          });
+        }
+        return;
+      }
+    }
+
+    // 3. Custom, chamfer, or alcove: extend/shorten endpoint B along wall direction
+    const aIdx = seg.index;
+    const bIdx = (seg.index + 1) % polygon.length;
+    const ptA = polygon[aIdx];
+    const nextBX = Math.max(
+      -550,
+      Math.min(550, Math.round(ptA.xCm + seg.tx * targetLen)),
+    );
+    const nextBZ = Math.max(
+      -550,
+      Math.min(550, Math.round(ptA.zCm + seg.tz * targetLen)),
+    );
+
+    const nextPoly = polygon.map((p, idx) =>
+      idx === bIdx ? { xCm: nextBX, zCm: nextBZ } : { ...p },
+    );
+    commitCustomPolygon(nextPoly);
+  };
+
+  const commitWallDraft = (segIdx: number) => {
+    if (!wallDraft || wallDraft.index !== segIdx) return;
+    const parsed = Number(wallDraft.value);
+    setWallDraft(null);
+    if (Number.isFinite(parsed) && parsed >= 40) {
+      handleSetWallLength(segIdx, parsed);
+    }
+  };
+
   const handleInsertVertex = (edgeIndex: number) => {
     const base = [...polygon];
     const a = base[edgeIndex];
@@ -212,6 +375,7 @@ export function RoomDimensionsPanel({
   ) => {
     e.stopPropagation();
     setSelectedVertexIdx(idx);
+    setSelectedWallIdx(null);
     setDraggingIdx(idx);
     lockedFrameRef.current = liveFrame;
     try {
@@ -262,6 +426,16 @@ export function RoomDimensionsPanel({
     }
   };
 
+  const focusWallInput = (segIdx: number) => {
+    setSelectedWallIdx(segIdx);
+    setSelectedVertexIdx(null);
+    const el = wallInputRefs.current[segIdx];
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  };
+
   const selectedVertex =
     selectedVertexIdx !== null ? polygon[selectedVertexIdx] ?? null : null;
 
@@ -277,23 +451,25 @@ export function RoomDimensionsPanel({
     })
     .join(" ");
 
+  const activeHighlightWall = hoveredWallIdx ?? selectedWallIdx;
+
   return (
-    <div className="bg-[#f6f3ec] border border-[#dfd9cd] px-2.5 py-2 text-xs">
-      <div className="grid grid-cols-1 md:grid-cols-[1fr_256px] gap-3 items-start">
-        {/* Left column: Room name, exact dimensions, shape presets, finishes */}
-        <div className="space-y-2 min-w-0">
-          {/* Row 1: Name + Exact Bounding Dimensions + Actions */}
+    <div className="bg-[#f6f3ec] border border-[#dfd9cd] px-3 py-3 text-xs">
+      <div className="grid grid-cols-1 md:grid-cols-[1fr_348px] gap-4 items-start">
+        {/* Left column: Room name, general dimensions, shapes, per-wall lengths, finishes */}
+        <div className="space-y-3 min-w-0">
+          {/* Row 1: Name + General Bounding Dimensions + Actions */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
                 aria-label="Nombre de habitación"
                 value={roomName}
                 onChange={(e) => onRenameRoom(e.target.value)}
-                className="bg-white border border-[#cfc8ba] px-2 py-1 text-xs text-[#1c1b18] w-32"
+                className="bg-white border border-[#cfc8ba] px-2.5 py-1.5 text-xs font-medium text-[#1c1b18] w-36 sm:w-40"
               />
-              <label className="inline-flex items-center gap-1 text-[11px] text-[#5d574e]">
-                Ancho
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
+                Ancho total
                 <input
                   type="number"
                   min={120}
@@ -303,11 +479,11 @@ export function RoomDimensionsPanel({
                   onChange={(e) =>
                     handleScaleDimension("width", Number(e.target.value))
                   }
-                  className="w-16 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  className="w-16 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
                 />
               </label>
-              <label className="inline-flex items-center gap-1 text-[11px] text-[#5d574e]">
-                Fondo
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
+                Fondo total
                 <input
                   type="number"
                   min={120}
@@ -317,10 +493,10 @@ export function RoomDimensionsPanel({
                   onChange={(e) =>
                     handleScaleDimension("depth", Number(e.target.value))
                   }
-                  className="w-16 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  className="w-16 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
                 />
               </label>
-              <label className="inline-flex items-center gap-1 text-[11px] text-[#5d574e]">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
                 Alto
                 <input
                   type="number"
@@ -336,16 +512,16 @@ export function RoomDimensionsPanel({
                       ),
                     })
                   }
-                  className="w-14 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  className="w-15 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
                 />
               </label>
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={onDuplicateRoom}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs border border-[#cfc8ba] bg-white text-[#1c1b18] hover:bg-[#efece5] cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs border border-[#cfc8ba] bg-white text-[#1c1b18] hover:bg-[#efece5] cursor-pointer"
                 title="Duplicar habitación"
               >
                 <Copy className="w-3 h-3" />
@@ -355,7 +531,7 @@ export function RoomDimensionsPanel({
                 <button
                   type="button"
                   onClick={onDeleteRoom}
-                  className="inline-flex items-center px-1.5 py-1 text-xs border border-[#d8b8b3] bg-white text-[#943225] hover:bg-[#fbefed] cursor-pointer"
+                  className="inline-flex items-center px-2 py-1.5 text-xs border border-[#d8b8b3] bg-white text-[#943225] hover:bg-[#fbefed] cursor-pointer"
                   title="Borrar habitación"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -364,7 +540,7 @@ export function RoomDimensionsPanel({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-2 py-1 text-xs font-medium text-[#1c1b18] hover:underline cursor-pointer"
+                className="px-3 py-1.5 text-xs font-medium bg-[#1c1b18] text-white hover:bg-[#33312c] cursor-pointer"
               >
                 Listo
               </button>
@@ -372,20 +548,22 @@ export function RoomDimensionsPanel({
           </div>
 
           {/* Row 2: Floor Shape Presets */}
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-[11px] text-[#5d574e]">
-              <span className="truncate">Forma de la habitación:</span>
+              <span className="font-medium text-[#1c1b18]">
+                Forma de la habitación
+              </span>
               <span className="font-mono tabular-nums text-[#1c1b18] font-medium whitespace-nowrap shrink-0">
-                {areaSqM.toFixed(1)} m² · {polygon.length} esquinas
+                {areaSqM.toFixed(1)} m² · {segments.length} paredes
               </span>
             </div>
-            <div className="flex sm:flex-wrap items-center gap-1 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0">
+            <div className="flex sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0">
               {ROOM_SHAPE_PRESETS.map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
                   onClick={() => handleSelectShape(preset.id)}
-                  className={`px-2.5 sm:px-2 py-1.5 sm:py-0.5 text-[11px] border whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-2.5 py-1 text-xs border whitespace-nowrap shrink-0 cursor-pointer ${
                     shapeType === preset.id
                       ? "bg-[#1c1b18] text-white border-[#1c1b18] font-medium"
                       : "bg-white text-[#4c4841] border-[#cfc8ba] hover:border-[#1c1b18]"
@@ -397,161 +575,270 @@ export function RoomDimensionsPanel({
             </div>
           </div>
 
-          {/* Row 3: Cutout measurements OR Selected Custom Vertex Editor */}
-          {activePreset.hasCutout && (
-            <div className="flex flex-wrap items-center gap-3 bg-white border border-[#e2dcd0] px-2 py-1.5 text-[11px] text-[#5d574e]">
-              <span className="font-medium text-[#1c1b18]">
-                Medidas del recorte:
+          {/* Row 3: Individual Per-Wall Measurements Grid */}
+          <div className="bg-white border border-[#dfd9cd] p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-[#1c1b18]">
+                Medidas de cada pared (cm)
               </span>
-              <label className="inline-flex items-center gap-1">
-                Ancho (cm)
-                <input
-                  type="number"
-                  min={40}
-                  max={Math.max(40, room.widthCm - 90)}
-                  step={1}
-                  value={cutoutWidthVal}
-                  onChange={(e) =>
-                    onUpdateRoom({
-                      cutoutWidthCm: Math.max(
-                        40,
-                        Math.min(
-                          room.widthCm - 90,
-                          Math.round(Number(e.target.value)) || 120,
-                        ),
-                      ),
-                    })
-                  }
-                  className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
-                />
-              </label>
-              <label className="inline-flex items-center gap-1">
-                Fondo (cm)
-                <input
-                  type="number"
-                  min={40}
-                  max={Math.max(40, room.depthCm - 90)}
-                  step={1}
-                  value={cutoutDepthVal}
-                  onChange={(e) =>
-                    onUpdateRoom({
-                      cutoutDepthCm: Math.max(
-                        40,
-                        Math.min(
-                          room.depthCm - 90,
-                          Math.round(Number(e.target.value)) || 120,
-                        ),
-                      ),
-                    })
-                  }
-                  className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
-                />
-              </label>
+              <span className="text-[#756e62]">
+                Pulsa una pared en el plano o edita su longitud exacta
+              </span>
             </div>
-          )}
 
-          {shapeType === "custom" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-[#e2dcd0] px-2 py-1.5 text-[11px] text-[#5d574e]">
-              {selectedVertex && selectedVertexIdx !== null ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-[#2d6a4f]">
-                    Esquina #{selectedVertexIdx + 1}
-                  </span>
-                  <label className="inline-flex items-center gap-1">
-                    X
-                    <input
-                      type="number"
-                      min={-550}
-                      max={550}
-                      step={1}
-                      value={selectedVertex.xCm}
-                      onChange={(e) => {
-                        const val = Math.max(
-                          -550,
-                          Math.min(550, Math.round(Number(e.target.value)) || 0),
-                        );
-                        commitCustomPolygon(
-                          polygon.map((p, idx) =>
-                            idx === selectedVertexIdx ? { ...p, xCm: val } : p,
-                          ),
-                        );
-                      }}
-                      className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
-                    />
-                  </label>
-                  <label className="inline-flex items-center gap-1">
-                    Z
-                    <input
-                      type="number"
-                      min={-550}
-                      max={550}
-                      step={1}
-                      value={selectedVertex.zCm}
-                      onChange={(e) => {
-                        const val = Math.max(
-                          -550,
-                          Math.min(550, Math.round(Number(e.target.value)) || 0),
-                        );
-                        commitCustomPolygon(
-                          polygon.map((p, idx) =>
-                            idx === selectedVertexIdx ? { ...p, zCm: val } : p,
-                          ),
-                        );
-                      }}
-                      className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
-                    />
-                  </label>
-                  {polygon.length > 3 && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteVertex(selectedVertexIdx)}
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 border border-[#d8b8b3] text-[#943225] hover:bg-[#fbefed] cursor-pointer"
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {segments.map((seg, idx) => {
+                const isActive = activeHighlightWall === idx;
+                const isEditing = wallDraft?.index === idx;
+                const displayVal = isEditing
+                  ? wallDraft.value
+                  : String(seg.lengthCm);
+                const isDirty =
+                  isEditing &&
+                  Number(wallDraft.value) !== seg.lengthCm &&
+                  Number(wallDraft.value) >= 40;
+
+                return (
+                  <div
+                    key={`wall-input-${idx}`}
+                    onMouseEnter={() => setHoveredWallIdx(idx)}
+                    onMouseLeave={() =>
+                      setHoveredWallIdx((prev) => (prev === idx ? null : prev))
+                    }
+                    className={`flex items-center justify-between gap-1.5 px-2 py-1.5 border transition-colors ${
+                      isActive
+                        ? "border-[#2d6a4f] bg-[#f2f7f4]"
+                        : "border-[#e4dfd5] bg-[#faf9f6]"
+                    }`}
+                  >
+                    <span
+                      className={`text-[11px] font-medium truncate ${
+                        isActive ? "text-[#2d6a4f]" : "text-[#4c4841]"
+                      }`}
                     >
-                      <Trash2 className="w-3 h-3" />
-                      Quitar
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <span>
-                  Arrastra esquinas en el plano o pulsa <strong>+</strong> en
-                  cualquier pared para añadir una esquina.
-                </span>
-              )}
+                      {getWallDescriptiveLabel(seg, idx)}
+                    </span>
 
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleRecenterCustomPolygon}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 border border-[#cfc8ba] bg-[#faf8f4] text-[#1c1b18] hover:bg-[#efece5] whitespace-nowrap cursor-pointer"
-                  title="Centrar el polígono en el origen"
-                >
-                  <Crosshair className="w-3 h-3" />
-                  Centrar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    commitCustomPolygon(
-                      buildPresetPolygonCm(
-                        "rectangle",
-                        room.widthCm,
-                        room.depthCm,
-                      ),
-                    );
-                    setSelectedVertexIdx(null);
-                  }}
-                  className="px-1.5 py-0.5 border border-[#cfc8ba] bg-[#faf8f4] text-[#5d574e] hover:text-[#1c1b18] whitespace-nowrap cursor-pointer"
-                >
-                  Reset
-                </button>
-              </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <input
+                        ref={(el) => {
+                          wallInputRefs.current[idx] = el;
+                        }}
+                        type="number"
+                        min={40}
+                        max={1200}
+                        step={1}
+                        aria-label={`Longitud ${getWallDescriptiveLabel(seg, idx)} en cm`}
+                        value={displayVal}
+                        onFocus={() => {
+                          setSelectedWallIdx(idx);
+                          setSelectedVertexIdx(null);
+                          setWallDraft({
+                            index: idx,
+                            value: String(seg.lengthCm),
+                          });
+                        }}
+                        onChange={(e) => {
+                          setWallDraft({ index: idx, value: e.target.value });
+                        }}
+                        onBlur={() => commitWallDraft(idx)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitWallDraft(idx);
+                            e.currentTarget.blur();
+                          } else if (e.key === "Escape") {
+                            setWallDraft(null);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        className="w-16 bg-white border border-[#cfc8ba] focus:border-[#2d6a4f] focus:outline-none px-1.5 py-1 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
+                      />
+                      {isDirty ? (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            commitWallDraft(idx);
+                          }}
+                          className="p-1 bg-[#2d6a4f] text-white hover:bg-[#23543e] cursor-pointer"
+                          title="Aplicar medida"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                      ) : (
+                        <span className="text-[10px] text-[#756e62]">cm</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          )}
+
+            {/* Cutout quick fields for presets with cutout OR Custom vertex editor */}
+            {activePreset.hasCutout && (
+              <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[#ece7de] text-[11px] text-[#5d574e]">
+                <span className="font-medium text-[#1c1b18]">
+                  Recorte rápido:
+                </span>
+                <label className="inline-flex items-center gap-1.5">
+                  Ancho recorte
+                  <input
+                    type="number"
+                    min={40}
+                    max={Math.max(40, room.widthCm - 90)}
+                    step={1}
+                    value={cutoutWidthVal}
+                    onChange={(e) =>
+                      onUpdateRoom({
+                        cutoutWidthCm: Math.max(
+                          40,
+                          Math.min(
+                            room.widthCm - 90,
+                            Math.round(Number(e.target.value)) || 120,
+                          ),
+                        ),
+                      })
+                    }
+                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  />
+                  <span>cm</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  Fondo recorte
+                  <input
+                    type="number"
+                    min={40}
+                    max={Math.max(40, room.depthCm - 90)}
+                    step={1}
+                    value={cutoutDepthVal}
+                    onChange={(e) =>
+                      onUpdateRoom({
+                        cutoutDepthCm: Math.max(
+                          40,
+                          Math.min(
+                            room.depthCm - 90,
+                            Math.round(Number(e.target.value)) || 120,
+                          ),
+                        ),
+                      })
+                    }
+                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  />
+                  <span>cm</span>
+                </label>
+              </div>
+            )}
+
+            {shapeType === "custom" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#ece7de] text-[11px] text-[#5d574e]">
+                {selectedVertex && selectedVertexIdx !== null ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-[#2d6a4f]">
+                      Esquina #{selectedVertexIdx + 1}
+                    </span>
+                    <label className="inline-flex items-center gap-1">
+                      X
+                      <input
+                        type="number"
+                        min={-550}
+                        max={550}
+                        step={1}
+                        value={selectedVertex.xCm}
+                        onChange={(e) => {
+                          const val = Math.max(
+                            -550,
+                            Math.min(
+                              550,
+                              Math.round(Number(e.target.value)) || 0,
+                            ),
+                          );
+                          commitCustomPolygon(
+                            polygon.map((p, idx) =>
+                              idx === selectedVertexIdx ? { ...p, xCm: val } : p,
+                            ),
+                          );
+                        }}
+                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      Z
+                      <input
+                        type="number"
+                        min={-550}
+                        max={550}
+                        step={1}
+                        value={selectedVertex.zCm}
+                        onChange={(e) => {
+                          const val = Math.max(
+                            -550,
+                            Math.min(
+                              550,
+                              Math.round(Number(e.target.value)) || 0,
+                            ),
+                          );
+                          commitCustomPolygon(
+                            polygon.map((p, idx) =>
+                              idx === selectedVertexIdx ? { ...p, zCm: val } : p,
+                            ),
+                          );
+                        }}
+                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                      />
+                    </label>
+                    {polygon.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteVertex(selectedVertexIdx)}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 border border-[#d8b8b3] text-[#943225] hover:bg-[#fbefed] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Quitar
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <span>
+                    Arrastra esquinas en el plano o pulsa <strong>+</strong> en
+                    una pared para añadir un ángulo.
+                  </span>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleRecenterCustomPolygon}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 border border-[#cfc8ba] bg-[#faf8f4] text-[#1c1b18] hover:bg-[#efece5] whitespace-nowrap cursor-pointer"
+                    title="Centrar el polígono en el origen"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    Centrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      commitCustomPolygon(
+                        buildPresetPolygonCm(
+                          "rectangle",
+                          room.widthCm,
+                          room.depthCm,
+                        ),
+                      );
+                      setSelectedVertexIdx(null);
+                    }}
+                    className="px-2 py-0.5 border border-[#cfc8ba] bg-[#faf8f4] text-[#5d574e] hover:text-[#1c1b18] whitespace-nowrap cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Row 4: Baseboards + Lighting */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#e5dfd3] text-[11px] text-[#5d574e]">
-            <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#e5dfd3] text-[11px] text-[#5d574e]">
+            <div className="flex items-center gap-1.5">
               <span>Rodapié:</span>
               {(
                 [
@@ -564,7 +851,7 @@ export function RoomDimensionsPanel({
                   key={bb.id}
                   type="button"
                   onClick={() => onUpdateRoom({ baseboardStyle: bb.id })}
-                  className={`px-2 py-0.5 text-[11px] border whitespace-nowrap cursor-pointer ${
+                  className={`px-2.5 py-1 text-[11px] border whitespace-nowrap cursor-pointer ${
                     room.baseboardStyle === bb.id
                       ? "bg-[#1c1b18] text-white border-[#1c1b18]"
                       : "bg-white text-[#5d574e] border-[#cfc8ba]"
@@ -575,7 +862,7 @@ export function RoomDimensionsPanel({
               ))}
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <span>Luz:</span>
               {(
                 [
@@ -588,7 +875,7 @@ export function RoomDimensionsPanel({
                   key={lt.id}
                   type="button"
                   onClick={() => onUpdateRoom({ lightingPreset: lt.id })}
-                  className={`px-2 py-0.5 text-[11px] border whitespace-nowrap cursor-pointer ${
+                  className={`px-2.5 py-1 text-[11px] border whitespace-nowrap cursor-pointer ${
                     room.lightingPreset === lt.id
                       ? "bg-[#1c1b18] text-white border-[#1c1b18]"
                       : "bg-white text-[#5d574e] border-[#cfc8ba]"
@@ -601,27 +888,27 @@ export function RoomDimensionsPanel({
           </div>
         </div>
 
-        {/* Right column: Interactive 2D Blueprint Editor */}
-        <div className="space-y-1">
+        {/* Right column: Enlarged Interactive 2D Blueprint Editor */}
+        <div className="space-y-1.5">
           <svg
             ref={svgRef}
             viewBox={`0 0 ${SVG_W} ${SVG_H}`}
             onPointerMove={handleSvgPointerMove}
             onPointerUp={handleSvgPointerUp}
             onPointerCancel={handleSvgPointerUp}
-            className="w-full h-[184px] sm:h-[166px] bg-white border border-[#cfc8ba] select-none touch-none"
+            className="w-full h-[228px] sm:h-[248px] bg-white border border-[#cfc8ba] select-none touch-none"
             aria-label="Editor interactivo de planta 2D"
           >
             {/* Subtle architectural background grid */}
             <defs>
               <pattern
                 id="blueprint-grid"
-                width="18"
-                height="18"
+                width="20"
+                height="20"
                 patternUnits="userSpaceOnUse"
               >
                 <path
-                  d="M 18 0 L 0 0 0 18"
+                  d="M 20 0 L 0 0 0 20"
                   fill="none"
                   stroke="#f1ede5"
                   strokeWidth="1"
@@ -631,47 +918,115 @@ export function RoomDimensionsPanel({
             <rect width={SVG_W} height={SVG_H} fill="url(#blueprint-grid)" />
 
             {/* Subtle N / S / O / E room compass orientation labels */}
-            <text x={SVG_W / 2} y={10} textAnchor="middle" fontSize="8" fontWeight="600" fill="#9a9285" className="pointer-events-none">N</text>
-            <text x={SVG_W / 2} y={SVG_H - 4} textAnchor="middle" fontSize="8" fontWeight="600" fill="#9a9285" className="pointer-events-none">S</text>
-            <text x={8} y={SVG_H / 2 + 3} textAnchor="middle" fontSize="8" fontWeight="600" fill="#9a9285" className="pointer-events-none">O</text>
-            <text x={SVG_W - 8} y={SVG_H / 2 + 3} textAnchor="middle" fontSize="8" fontWeight="600" fill="#9a9285" className="pointer-events-none">E</text>
+            <text
+              x={SVG_W / 2}
+              y={12}
+              textAnchor="middle"
+              fontSize="9"
+              fontWeight="600"
+              fill="#9a9285"
+              className="pointer-events-none"
+            >
+              N
+            </text>
+            <text
+              x={SVG_W / 2}
+              y={SVG_H - 5}
+              textAnchor="middle"
+              fontSize="9"
+              fontWeight="600"
+              fill="#9a9285"
+              className="pointer-events-none"
+            >
+              S
+            </text>
+            <text
+              x={10}
+              y={SVG_H / 2 + 3}
+              textAnchor="middle"
+              fontSize="9"
+              fontWeight="600"
+              fill="#9a9285"
+              className="pointer-events-none"
+            >
+              O
+            </text>
+            <text
+              x={SVG_W - 10}
+              y={SVG_H / 2 + 3}
+              textAnchor="middle"
+              fontSize="9"
+              fontWeight="600"
+              fill="#9a9285"
+              className="pointer-events-none"
+            >
+              E
+            </text>
 
             {/* Floor polygon fill */}
             <polygon points={svgPolyPoints} fill="#f4efe5" stroke="none" />
 
-            {/* Wall segments with live cm measurements and + split buttons */}
-            {segments.map((seg) => {
+            {/* Wall segments with clickable hitboxes, P1..Pn labels, live cm measurements & + split buttons */}
+            {segments.map((seg, idx) => {
               const pA = toSvg(seg.a.xCm, seg.a.zCm);
               const pB = toSvg(seg.b.xCm, seg.b.zCm);
               const midX = (pA.x + pB.x) * 0.5;
               const midY = (pA.y + pB.y) * 0.5;
-              const labelX = midX + seg.outwardX * 13;
-              const labelY = midY + seg.outwardZ * 13;
+              const labelX = midX + seg.outwardX * 19;
+              const labelY = midY + seg.outwardZ * 16;
+              const isHighlighted = activeHighlightWall === idx;
 
               return (
-                <g key={`edge-${seg.index}`}>
+                <g
+                  key={`edge-${seg.index}`}
+                  onMouseEnter={() => setHoveredWallIdx(idx)}
+                  onMouseLeave={() =>
+                    setHoveredWallIdx((prev) => (prev === idx ? null : prev))
+                  }
+                >
+                  {/* Generous clickable hitbox to focus this wall's length input */}
                   <line
                     x1={pA.x}
                     y1={pA.y}
                     x2={pB.x}
                     y2={pB.y}
-                    stroke="#1c1b18"
-                    strokeWidth={2.6}
-                    strokeLinecap="square"
+                    stroke="transparent"
+                    strokeWidth={14}
+                    className="cursor-pointer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusWallInput(idx);
+                    }}
                   />
 
-                  {/* Wall length in cm */}
+                  <line
+                    x1={pA.x}
+                    y1={pA.y}
+                    x2={pB.x}
+                    y2={pB.y}
+                    stroke={isHighlighted ? "#2d6a4f" : "#1c1b18"}
+                    strokeWidth={isHighlighted ? 4 : 2.8}
+                    strokeLinecap="square"
+                    className="pointer-events-none"
+                  />
+
+                  {/* Wall ID + length in cm */}
                   {seg.lengthCm >= 35 && (
                     <text
                       x={labelX}
                       y={labelY + 3}
                       textAnchor="middle"
-                      fontSize="9"
+                      fontSize={isHighlighted ? "10.5" : "9.5"}
+                      fontWeight={isHighlighted ? "700" : "600"}
                       fontFamily="monospace"
-                      fill="#5d574e"
-                      className="pointer-events-none"
+                      fill={isHighlighted ? "#2d6a4f" : "#4c4841"}
+                      className="cursor-pointer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        focusWallInput(idx);
+                      }}
                     >
-                      {seg.lengthCm}
+                      P{idx + 1}·{seg.lengthCm}
                     </text>
                   )}
 
@@ -682,10 +1037,10 @@ export function RoomDimensionsPanel({
                         e.stopPropagation();
                         handleInsertVertex(seg.index);
                       }}
-                      className="cursor-pointer group"
+                      className="cursor-pointer"
                     >
                       <title>
-                        Añadir esquina en esta pared ({seg.lengthCm} cm)
+                        Añadir esquina en P{idx + 1} ({seg.lengthCm} cm)
                       </title>
                       <rect
                         x={midX - 11}
@@ -700,15 +1055,15 @@ export function RoomDimensionsPanel({
                         width={11}
                         height={11}
                         fill="#ffffff"
-                        stroke="#9e9689"
-                        strokeWidth={1}
+                        stroke={isHighlighted ? "#2d6a4f" : "#9e9689"}
+                        strokeWidth={1.1}
                       />
                       <line
                         x1={midX - 2.8}
                         y1={midY}
                         x2={midX + 2.8}
                         y2={midY}
-                        stroke="#4c4841"
+                        stroke={isHighlighted ? "#2d6a4f" : "#4c4841"}
                         strokeWidth={1.2}
                       />
                       <line
@@ -716,7 +1071,7 @@ export function RoomDimensionsPanel({
                         y1={midY - 2.8}
                         x2={midX}
                         y2={midY + 2.8}
-                        stroke="#4c4841"
+                        stroke={isHighlighted ? "#2d6a4f" : "#4c4841"}
                         strokeWidth={1.2}
                       />
                     </g>
@@ -740,28 +1095,29 @@ export function RoomDimensionsPanel({
                     mover (Shift = 1 cm)
                   </title>
                   <rect
-                    x={s.x - 13}
-                    y={s.y - 13}
-                    width={26}
-                    height={26}
+                    x={s.x - 14}
+                    y={s.y - 14}
+                    width={28}
+                    height={28}
                     fill="transparent"
                   />
                   <rect
-                    x={s.x - 5.5}
-                    y={s.y - 5.5}
-                    width={11}
-                    height={11}
+                    x={s.x - 6}
+                    y={s.y - 6}
+                    width={12}
+                    height={12}
                     fill={isSelected ? "#2d6a4f" : "#1c1b18"}
                     stroke="#ffffff"
-                    strokeWidth={1.5}
+                    strokeWidth={1.6}
                   />
                 </g>
               );
             })}
           </svg>
-          <p className="text-[10px] text-[#756e62] text-center">
-            Arrastra esquinas · Pulsa <strong>+</strong> para añadir ángulos
-            (medidas en cm)
+          <p className="text-[11px] text-[#756e62] text-center">
+            Pulsa una pared (<strong>P1…P{segments.length}</strong>) para editar
+            su longitud · Arrastra esquinas o pulsa <strong>+</strong> para
+            añadir ángulos
           </p>
         </div>
       </div>
