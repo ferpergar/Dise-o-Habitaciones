@@ -14,15 +14,20 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV DATA_DIR=/app/data
 
 RUN npm init -y >/dev/null 2>&1 \
   && npm install --no-audit --no-fund express@^4.21.2 dotenv@^17.2.3 @google/genai@^2.4.0 \
-  && npm cache clean --force
+  && npm cache clean --force \
+  && mkdir -p /app/data \
+  && chown -R node:node /app/data
 
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/dist-server ./dist-server
 
 USER node
+
+VOLUME ["/app/data"]
 
 EXPOSE 3000
 

@@ -20,6 +20,9 @@ function readCliArg(flag: string): string | undefined {
 const PORT = Number(readCliArg("--port") || process.env.PORT) || 3000;
 const HOST = readCliArg("--host") || "0.0.0.0";
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
+const DATA_DIR = path.resolve(
+  process.env.DATA_DIR?.trim() || path.join(process.cwd(), "data"),
+);
 
 interface GroundedSource {
   url: string;
@@ -332,6 +335,137 @@ function sanitizeHttpUrl(raw: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+function resolveWorkspacePaths(): { dataFile: string; tmpFile: string } {
+  const dataFile = path.resolve(DATA_DIR, "workspace.json");
+  const tmpFile = path.resolve(DATA_DIR, "workspace.json.tmp");
+  const prefix = DATA_DIR.endsWith(path.sep) ? DATA_DIR : `${DATA_DIR}${path.sep}`;
+  if (!dataFile.startsWith(prefix) || !tmpFile.startsWith(prefix)) {
+    throw new Error("Ruta de almacenamiento fuera del directorio de datos permitido.");
+  }
+  return { dataFile, tmpFile };
+}
+
+function stripForbiddenKeys(value: unknown, depth = 0): unknown {
+  if (depth > 10) return null;
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    return typeof value === "number" && !Number.isFinite(value) ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 200).map((item) => stripForbiddenKeys(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
+      if (key === "productUrl") {
+        out[key] = sanitizeHttpUrl(val);
+      } else {
+        out[key] = stripForbiddenKeys(val, depth + 1);
+      }
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizeWorkspacePayload(
+  raw: unknown,
+): { activeRoomId: string; rooms: Array<Record<string, unknown>> } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.rooms) || obj.rooms.length === 0) return null;
+
+  const rooms: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < Math.min(obj.rooms.length, 40); i++) {
+    const r = obj.rooms[i];
+    if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+    const roomRec = r as Record<string, unknown>;
+    const id =
+      typeof roomRec.id === "string" && roomRec.id.trim()
+        ? roomRec.id.trim().slice(0, 100)
+        : `room-${i + 1}`;
+    const name =
+      typeof roomRec.name === "string" && roomRec.name.trim()
+        ? roomRec.name.trim().slice(0, 100)
+        : `Habitación ${i + 1}`;
+    const roomConfig =
+      roomRec.room && typeof roomRec.room === "object" && !Array.isArray(roomRec.room)
+        ? stripForbiddenKeys(roomRec.room)
+        : {};
+    const furniture = Array.isArray(roomRec.furniture)
+      ? (stripForbiddenKeys(roomRec.furniture.slice(0, 150)) as unknown[])
+      : [];
+    const frames = Array.isArray(roomRec.frames)
+      ? (stripForbiddenKeys(roomRec.frames.slice(0, 150)) as unknown[])
+      : [];
+    const architecture = Array.isArray(roomRec.architecture)
+      ? (stripForbiddenKeys(roomRec.architecture.slice(0, 100)) as unknown[])
+      : [];
+
+    rooms.push({
+      id,
+      name,
+      room: roomConfig,
+      furniture,
+      frames,
+      architecture,
+    });
+  }
+
+  if (rooms.length === 0) return null;
+  const rawActiveId =
+    typeof obj.activeRoomId === "string" ? obj.activeRoomId.trim() : "";
+  const activeRoomId = rooms.some((r) => r.id === rawActiveId)
+    ? rawActiveId
+    : String(rooms[0].id);
+
+  return { activeRoomId, rooms };
+}
+
+function readStoredWorkspace(): {
+  workspace: { activeRoomId: string; rooms: Array<Record<string, unknown>> } | null;
+  updatedAt: string | null;
+} {
+  const { dataFile } = resolveWorkspacePaths();
+  if (!fs.existsSync(dataFile)) {
+    return { workspace: null, updatedAt: null };
+  }
+  const rawText = fs.readFileSync(dataFile, "utf8");
+  const parsed = JSON.parse(rawText) as {
+    workspace?: unknown;
+    updatedAt?: unknown;
+  };
+  const sanitized = sanitizeWorkspacePayload(parsed?.workspace ?? parsed);
+  if (!sanitized) {
+    return { workspace: null, updatedAt: null };
+  }
+  const updatedAt =
+    typeof parsed?.updatedAt === "string" && parsed.updatedAt
+      ? parsed.updatedAt
+      : null;
+  return { workspace: sanitized, updatedAt };
+}
+
+function writeStoredWorkspace(workspace: {
+  activeRoomId: string;
+  rooms: Array<Record<string, unknown>>;
+}): string {
+  const { dataFile, tmpFile } = resolveWorkspacePaths();
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const updatedAt = new Date().toISOString();
+  const payload = JSON.stringify({ version: 1, updatedAt, workspace }, null, 2);
+  fs.writeFileSync(tmpFile, payload, "utf8");
+  fs.renameSync(tmpFile, dataFile);
+  return updatedAt;
 }
 
 function stripAccents(value: string): string {
@@ -817,6 +951,52 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.status(200).json({ status: "ok" });
   });
+
+  // Persistent NAS / server workspace storage shared across all devices on the network
+  app.get("/api/workspace", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const stored = readStoredWorkspace();
+      res.json(stored);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`Error leyendo workspace guardado en ${DATA_DIR}: ${msg}`);
+      res.status(500).json({
+        error: "No se pudo leer el proyecto guardado en el servidor.",
+      });
+    }
+  });
+
+  const handleSaveWorkspace = (req: express.Request, res: express.Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    const candidate =
+      req.body && typeof req.body === "object" && "workspace" in req.body
+        ? (req.body as { workspace?: unknown }).workspace
+        : req.body;
+
+    const sanitized = sanitizeWorkspacePayload(candidate);
+    if (!sanitized) {
+      res.status(400).json({
+        error: "Formato de habitaciones no válido para guardar.",
+      });
+      return;
+    }
+
+    try {
+      const updatedAt = writeStoredWorkspace(sanitized);
+      res.json({ ok: true, updatedAt });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`Error guardando workspace en ${DATA_DIR}: ${msg}`);
+      res.status(500).json({
+        error:
+          "No se pudo escribir el proyecto en el volumen del servidor. Comprueba los permisos de DATA_DIR.",
+      });
+    }
+  };
+
+  app.put("/api/workspace", handleSaveWorkspace);
+  app.post("/api/workspace", handleSaveWorkspace);
 
   // Direct live IKEA Spain catalog search (no Gemini API key or quota required)
   app.post("/api/ikea/search", async (req, res) => {

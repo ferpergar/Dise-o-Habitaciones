@@ -8,3 +8,4 @@ dist-server
 .aistudio
 *.log
 .DS_Store
+data

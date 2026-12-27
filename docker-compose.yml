@@ -12,8 +12,14 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - DATA_DIR=/app/data
       # Opcional: solo necesaria para activar el chatbot Asistente IA (IKEA y Leroy Merlin funcionan sin clave)
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      # Guarda tus habitaciones de forma persistente en el NAS (compartidas entre todos tus dispositivos)
+      - nordik_studio_data:/app/data
+      # Alternativa si prefieres carpeta visible en el NAS (asegúrate de que tenga permisos de escritura):
+      # - ./data:/app/data
     healthcheck:
       test:
         [
@@ -31,3 +37,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  nordik_studio_data:

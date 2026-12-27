@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -124,17 +124,27 @@ function normalizeRoomProject(raw: Partial<RoomProject>, index: number): RoomPro
   };
 }
 
+function normalizeWorkspaceState(
+  raw: Partial<WorkspaceState> | null | undefined,
+): WorkspaceState | null {
+  if (!raw || !Array.isArray(raw.rooms) || raw.rooms.length === 0) {
+    return null;
+  }
+  const rooms = raw.rooms.map((r, i) => normalizeRoomProject(r, i));
+  const activeRoomId = rooms.some((r) => r.id === raw.activeRoomId)
+    ? (raw.activeRoomId as string)
+    : rooms[0].id;
+  return { activeRoomId, rooms };
+}
+
 function loadInitialWorkspace(): WorkspaceState {
   try {
     const rawV3 = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
     if (rawV3) {
       const parsed = JSON.parse(rawV3) as Partial<WorkspaceState>;
-      if (Array.isArray(parsed.rooms) && parsed.rooms.length > 0) {
-        const rooms = parsed.rooms.map((r, i) => normalizeRoomProject(r, i));
-        const activeRoomId = rooms.some((r) => r.id === parsed.activeRoomId)
-          ? (parsed.activeRoomId as string)
-          : rooms[0].id;
-        return { activeRoomId, rooms };
+      const normalized = normalizeWorkspaceState(parsed);
+      if (normalized) {
+        return normalized;
       }
     }
 
@@ -212,17 +222,181 @@ export default function App() {
     [workspace.rooms, workspace.activeRoomId],
   );
 
-  // Persist entire multi-room workspace to localStorage
-  useEffect(() => {
+  const workspaceRef = useRef<WorkspaceState>(workspace);
+  workspaceRef.current = workspace;
+  const serverHydratedRef = useRef(false);
+  const lastSyncedJsonRef = useRef<string | null>(null);
+  const serverUpdatedAtRef = useRef<string | null>(null);
+  const dirtyRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+
+  const pushWorkspaceToServer = useCallback(async (snapshot: WorkspaceState) => {
+    const serialized = JSON.stringify(snapshot);
     try {
-      window.localStorage.setItem(
-        WORKSPACE_STORAGE_KEY,
-        JSON.stringify(workspace),
-      );
+      const res = await fetch("/api/workspace", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace: snapshot }),
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { updatedAt?: string | null };
+      lastSyncedJsonRef.current = serialized;
+      if (typeof data.updatedAt === "string") {
+        serverUpdatedAtRef.current = data.updatedAt;
+      }
+      if (JSON.stringify(workspaceRef.current) === serialized) {
+        dirtyRef.current = false;
+      }
+    } catch {
+      // Keep localStorage intact if server is temporarily unreachable
+    }
+  }, []);
+
+  // Load shared workspace from NAS / server on startup and seed server if empty
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/workspace", { cache: "no-store" });
+        if (!res.ok) {
+          serverHydratedRef.current = true;
+          return;
+        }
+        const data = (await res.json()) as {
+          workspace?: Partial<WorkspaceState> | null;
+          updatedAt?: string | null;
+        };
+        if (cancelled) return;
+
+        const remote = normalizeWorkspaceState(data.workspace);
+        if (remote) {
+          const remoteJson = JSON.stringify(remote);
+          lastSyncedJsonRef.current = remoteJson;
+          serverUpdatedAtRef.current =
+            typeof data.updatedAt === "string" ? data.updatedAt : null;
+          dirtyRef.current = false;
+          serverHydratedRef.current = true;
+          if (remoteJson !== JSON.stringify(workspaceRef.current)) {
+            setWorkspace(remote);
+          }
+        } else {
+          // First run on a fresh NAS volume: upload existing local rooms immediately
+          serverHydratedRef.current = true;
+          await pushWorkspaceToServer(workspaceRef.current);
+        }
+      } catch {
+        serverHydratedRef.current = true;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pushWorkspaceToServer]);
+
+  // Persist entire multi-room workspace locally and sync debounced changes to NAS / server
+  useEffect(() => {
+    const serialized = JSON.stringify(workspace);
+    try {
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serialized);
     } catch {
       // Ignore quota errors
     }
-  }, [workspace]);
+
+    if (!serverHydratedRef.current) return;
+    if (serialized === lastSyncedJsonRef.current) return;
+
+    dirtyRef.current = true;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void pushWorkspaceToServer(workspaceRef.current);
+    }, 450);
+
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [workspace, pushWorkspaceToServer]);
+
+  // Flush pending edits on tab hide/close and pull newer edits from NAS when returning to the app
+  useEffect(() => {
+    const flushPendingSave = () => {
+      if (!serverHydratedRef.current || !dirtyRef.current) return;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const payload = JSON.stringify({ workspace: workspaceRef.current });
+      if (typeof navigator.sendBeacon === "function") {
+        const blob = new Blob([payload], { type: "application/json" });
+        navigator.sendBeacon("/api/workspace", blob);
+      } else {
+        void fetch("/api/workspace", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+          keepalive: true,
+        });
+      }
+      lastSyncedJsonRef.current = JSON.stringify(workspaceRef.current);
+      dirtyRef.current = false;
+    };
+
+    const pullLatestFromServer = async () => {
+      if (!serverHydratedRef.current || dirtyRef.current) return;
+      try {
+        const res = await fetch("/api/workspace", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          workspace?: Partial<WorkspaceState> | null;
+          updatedAt?: string | null;
+        };
+        if (
+          typeof data.updatedAt === "string" &&
+          data.updatedAt !== serverUpdatedAtRef.current
+        ) {
+          const remote = normalizeWorkspaceState(data.workspace);
+          if (remote && !dirtyRef.current) {
+            const remoteJson = JSON.stringify(remote);
+            lastSyncedJsonRef.current = remoteJson;
+            serverUpdatedAtRef.current = data.updatedAt;
+            if (remoteJson !== JSON.stringify(workspaceRef.current)) {
+              setWorkspace(remote);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient offline focus events
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSave();
+      } else if (document.visibilityState === "visible") {
+        void pullLatestFromServer();
+      }
+    };
+
+    const onFocus = () => {
+      void pullLatestFromServer();
+    };
+
+    window.addEventListener("pagehide", flushPendingSave);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flushPendingSave);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
 
   // Keyboard shortcut "H" to collapse/expand bottom dock
   useEffect(() => {

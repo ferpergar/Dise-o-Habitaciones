@@ -41,8 +41,9 @@ Por defecto, los paquetes nuevos en GHCR se crean como **Privados**:
 2. Pon como nombre `nordik-studio-ar` y pega el contenido de `docker-compose.yml`.
 3. Reemplaza `ghcr.io/<TU_USUARIO>/<TU_REPO>:latest` por tu ruta real en **minúsculas**.
 4. *(Opcional)* Si el puerto `3000` ya está en uso en tu NAS, cambia `"3000:3000"` por ejemplo a `"3080:3000"`.
-5. **Claves opcionales:** la búsqueda en directo de IKEA España, el catálogo integrado de IKEA / Leroy Merlin y el guardado automático funcionan sin claves API. Si quieres usar también el chatbot **Asistente IA**, añade tu variable `GEMINI_API_KEY` en `environment` del compose.
-6. Pulsa **Desplegar**. Cuando el estado del contenedor pase a **Healthy**, podrás abrir la app en `http://<IP_DEL_NAS>:3000`.
+5. **Guardado compartido en el NAS:** el volumen `nordik_studio_data:/app/data` guarda automáticamente tus habitaciones en el NAS para que aparezcan en todos tus dispositivos (móvil, tablet, PC) y se conserven al actualizar la imagen.
+6. **Claves opcionales:** la búsqueda en directo de IKEA España y el catálogo de Leroy Merlin funcionan sin claves API. Si quieres usar también el chatbot **Asistente IA**, añade tu variable `GEMINI_API_KEY` en `environment` del compose.
+7. Pulsa **Desplegar**. Cuando el estado del contenedor pase a **Healthy**, podrás abrir la app en `http://<IP_DEL_NAS>:3000`.
 
 ---
 
