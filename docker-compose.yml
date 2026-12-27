@@ -1,7 +1,6 @@
 services:
   nordik-studio-ar:
-    # Sustituye <TU_USUARIO>/<TU_REPO> por tu usuario y repositorio en minúsculas
-    image: ghcr.io/<TU_USUARIO>/<TU_REPO>:latest
+    image: ghcr.io/ferpergar/dise-o-habitaciones:latest
     # Descomenta la línea siguiente solo si quieres compilar localmente (docker compose up -d --build)
     # build: .
     container_name: nordik-studio-ar

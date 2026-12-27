@@ -1,13 +1,10 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS deps
+FROM --platform=$BUILDPLATFORM node:22-slim AS builder
 WORKDIR /app
 
 COPY package*.json ./
 RUN npm install --no-audit --no-fund
-
-FROM deps AS builder
-WORKDIR /app
 
 COPY . .
 RUN npm run build && npm run build:server
@@ -18,8 +15,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 
-COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+RUN npm init -y >/dev/null 2>&1 \
+  && npm install --no-audit --no-fund express@^4.21.2 dotenv@^17.2.3 \
+  && npm cache clean --force
 
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/dist-server ./dist-server
