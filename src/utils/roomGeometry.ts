@@ -471,3 +471,249 @@ export function getShapeDisplayLabel(room: RoomConfig): string {
   const found = ROOM_SHAPE_PRESETS.find((p) => p.id === shape);
   return found ? found.label : "Rectángulo";
 }
+
+type RectEdgeKind = "H" | "V" | "D";
+
+interface RectEdgeVec {
+  kind: RectEdgeKind;
+  vx: number;
+  vz: number;
+}
+
+function distributeAxisClosure(
+  edges: RectEdgeVec[],
+  axis: "x" | "z",
+  lockedIdx?: number,
+): void {
+  const getVal = (e: RectEdgeVec) => (axis === "x" ? e.vx : e.vz);
+  const setVal = (e: RectEdgeVec, v: number) => {
+    if (axis === "x") e.vx = v;
+    else e.vz = v;
+  };
+
+  const sumAxis = () => edges.reduce((acc, e) => acc + getVal(e), 0);
+  let residual = Math.round(sumAxis());
+  if (residual === 0) return;
+
+  const minLen = 35;
+  const lockedVal =
+    lockedIdx !== undefined && edges[lockedIdx] ? getVal(edges[lockedIdx]) : 0;
+
+  // Helper to absorb -residual across a pool of edge indices while keeping sign & min length
+  const absorbAcross = (indices: number[]) => {
+    if (residual === 0 || indices.length === 0) return;
+    const weights = indices.map((idx) => Math.max(1, Math.abs(getVal(edges[idx]))));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    if (totalWeight <= 0) return;
+
+    let remaining = -residual;
+    for (let k = 0; k < indices.length; k++) {
+      const idx = indices[k];
+      const cur = getVal(edges[idx]);
+      const sign = cur >= 0 ? 1 : -1;
+      const desiredDelta =
+        k === indices.length - 1
+          ? remaining
+          : Math.round((-residual * weights[k]) / totalWeight);
+
+      // Clamp so edge does not flip sign or collapse below minLen
+      const minAllowed = sign > 0 ? minLen : -1150;
+      const maxAllowed = sign > 0 ? 1150 : -minLen;
+      const clampedNext = Math.max(
+        minAllowed,
+        Math.min(maxAllowed, cur + desiredDelta),
+      );
+      const actualDelta = clampedNext - cur;
+      setVal(edges[idx], clampedNext);
+      remaining -= actualDelta;
+    }
+    residual = Math.round(sumAxis());
+  };
+
+  const allUnlocked = edges
+    .map((e, idx) => ({ e, idx }))
+    .filter(({ e, idx }) => idx !== lockedIdx && getVal(e) !== 0)
+    .map(({ idx }) => idx);
+
+  // When a specific wall was just edited, prefer adjusting opposing-direction walls first
+  // so the room grows/shrinks cleanly without shifting sibling walls unnecessarily.
+  if (lockedIdx !== undefined && lockedVal !== 0) {
+    const lockedSign = lockedVal > 0 ? 1 : -1;
+    const opposite = allUnlocked.filter(
+      (idx) => (getVal(edges[idx]) > 0 ? 1 : -1) === -lockedSign,
+    );
+    const sameSide = allUnlocked.filter(
+      (idx) => (getVal(edges[idx]) > 0 ? 1 : -1) === lockedSign,
+    );
+    absorbAcross(opposite);
+    if (residual !== 0) absorbAcross(sameSide);
+  } else {
+    // General rectification: balance across all edges moving on this axis
+    const canShrink = allUnlocked.filter(
+      (idx) => Math.sign(getVal(edges[idx])) === Math.sign(residual),
+    );
+    const canGrow = allUnlocked.filter(
+      (idx) => Math.sign(getVal(edges[idx])) !== Math.sign(residual),
+    );
+    // Split error evenly between shrinking longer side and growing shorter side
+    if (canShrink.length > 0 && canGrow.length > 0) {
+      absorbAcross(allUnlocked);
+    } else {
+      absorbAcross(canGrow);
+      if (residual !== 0) absorbAcross(canShrink);
+    }
+  }
+
+  // Final safety pass so closure error is strictly 0 cm
+  if (residual !== 0) {
+    const fallbackIdx =
+      allUnlocked.sort(
+        (a, b) => Math.abs(getVal(edges[b])) - Math.abs(getVal(edges[a])),
+      )[0] ?? 0;
+    if (edges[fallbackIdx]) {
+      setVal(edges[fallbackIdx], getVal(edges[fallbackIdx]) - residual);
+    }
+  }
+}
+
+function classifyEdgesForRectification(
+  pts: FloorPointCm[],
+  strictOrthogonal: boolean,
+): RectEdgeVec[] {
+  const n = pts.length;
+  const raw = pts.map((a, i) => {
+    const b = pts[(i + 1) % n];
+    const dx = b.xCm - a.xCm;
+    const dz = b.zCm - a.zCm;
+    const len = Math.hypot(dx, dz);
+    return { dx, dz, len };
+  });
+
+  // First pass: identify clear H/V vs potential 45° chamfer diagonals
+  const baseKinds: RectEdgeKind[] = raw.map(({ dx, dz }) => {
+    const adx = Math.abs(dx);
+    const adz = Math.abs(dz);
+    if (!strictOrthogonal && adx > 20 && adz > 20) {
+      const ratio = adx / adz;
+      if (ratio >= 0.72 && ratio <= 1.38) {
+        return "D";
+      }
+    }
+    return adx >= adz ? "H" : "V";
+  });
+
+  // Keep "D" only if it truly connects an H wall and a V wall (authentic chamfer corner)
+  const finalKinds: RectEdgeKind[] = baseKinds.map((kind, i) => {
+    if (kind !== "D") return kind;
+    const prev = baseKinds[(i - 1 + n) % n];
+    const next = baseKinds[(i + 1) % n];
+    const connectsPerpendicular =
+      (prev === "H" && next === "V") || (prev === "V" && next === "H");
+    if (connectsPerpendicular) return "D";
+    return Math.abs(raw[i].dx) >= Math.abs(raw[i].dz) ? "H" : "V";
+  });
+
+  return raw.map(({ dx, dz, len }, i) => {
+    const kind = finalKinds[i];
+    const safeLen = Math.max(40, Math.round(len));
+    if (kind === "H") {
+      return { kind: "H", vx: (dx >= 0 ? 1 : -1) * safeLen, vz: 0 };
+    }
+    if (kind === "V") {
+      return { kind: "V", vx: 0, vz: (dz >= 0 ? 1 : -1) * safeLen };
+    }
+    return { kind: "D", vx: Math.round(dx), vz: Math.round(dz) };
+  });
+}
+
+function buildCenteredPolygonFromEdges(
+  edges: RectEdgeVec[],
+  centerRef?: { xCm: number; zCm: number },
+): FloorPointCm[] {
+  const built: FloorPointCm[] = [];
+  let cx = 0;
+  let cz = 0;
+  for (let i = 0; i < edges.length; i++) {
+    built.push({ xCm: Math.round(cx), zCm: Math.round(cz) });
+    cx += edges[i].vx;
+    cz += edges[i].vz;
+  }
+
+  const b = computePolygonBoundsCm(built);
+  const midX = (b.minX + b.maxX) * 0.5;
+  const midZ = (b.minZ + b.maxZ) * 0.5;
+  const targetX = centerRef ? centerRef.xCm : 0;
+  const targetZ = centerRef ? centerRef.zCm : 0;
+
+  return ensureClockwiseXZ(
+    built.map((p) => ({
+      xCm: Math.max(-580, Math.min(580, Math.round(p.xCm - midX + targetX))),
+      zCm: Math.max(-580, Math.min(580, Math.round(p.zCm - midZ + targetZ))),
+    })),
+  );
+}
+
+/**
+ * Reorganizes a room polygon so its walls snap cleanly to straight 0°/90° angles
+ * (preserving genuine 45° chamfer corners unless strictOrthogonal is true),
+ * closes the loop with zero gap, and centers the floorplan at the origin.
+ */
+export function rectifyRoomPolygonCm(
+  points: FloorPointCm[],
+  strictOrthogonal = false,
+): FloorPointCm[] {
+  if (points.length < 4) return ensureClockwiseXZ(points);
+  const clockwise = ensureClockwiseXZ(points);
+  const edges = classifyEdgesForRectification(clockwise, strictOrthogonal);
+
+  distributeAxisClosure(edges, "x");
+  distributeAxisClosure(edges, "z");
+
+  const result = buildCenteredPolygonFromEdges(edges, { xCm: 0, zCm: 0 });
+  if (Math.abs(signedAreaXZ(result)) < 500) {
+    return clockwise;
+  }
+  return result;
+}
+
+/**
+ * Sets a specific wall segment to `targetLenCm` and immediately rectifies the room
+ * so all orthogonal walls stay crisp and straight (90°) while keeping the edited wall exact.
+ */
+export function updatePolygonWallLengthRectified(
+  points: FloorPointCm[],
+  wallIndex: number,
+  targetLenCm: number,
+): FloorPointCm[] {
+  const clockwise = ensureClockwiseXZ(points);
+  if (clockwise.length < 4 || wallIndex < 0 || wallIndex >= clockwise.length) {
+    return clockwise;
+  }
+
+  const clampedLen = Math.max(40, Math.min(1150, Math.round(targetLenCm)));
+  const edges = classifyEdgesForRectification(clockwise, false);
+  const targetEdge = edges[wallIndex];
+  if (!targetEdge) return clockwise;
+
+  if (targetEdge.kind === "H") {
+    targetEdge.vx = (targetEdge.vx >= 0 ? 1 : -1) * clampedLen;
+    targetEdge.vz = 0;
+  } else if (targetEdge.kind === "V") {
+    targetEdge.vx = 0;
+    targetEdge.vz = (targetEdge.vz >= 0 ? 1 : -1) * clampedLen;
+  } else {
+    const curLen = Math.max(1, Math.hypot(targetEdge.vx, targetEdge.vz));
+    targetEdge.vx = Math.round((targetEdge.vx / curLen) * clampedLen);
+    targetEdge.vz = Math.round((targetEdge.vz / curLen) * clampedLen);
+  }
+
+  distributeAxisClosure(edges, "x", wallIndex);
+  distributeAxisClosure(edges, "z", wallIndex);
+
+  const result = buildCenteredPolygonFromEdges(edges, { xCm: 0, zCm: 0 });
+  if (Math.abs(signedAreaXZ(result)) < 500) {
+    return clockwise;
+  }
+  return result;
+}
+

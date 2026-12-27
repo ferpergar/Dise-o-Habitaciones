@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Check, Copy, Crosshair, Trash2 } from "lucide-react";
+import { Check, Copy, Crosshair, Grid2x2, Trash2 } from "lucide-react";
 import type {
   BaseboardStyle,
   FloorPointCm,
@@ -15,6 +15,8 @@ import {
   computePolygonBoundsCm,
   getRoomFloorPolygonCm,
   getRoomWallSegments,
+  rectifyRoomPolygonCm,
+  updatePolygonWallLengthRectified,
   type RoomWallSegment,
 } from "../utils/roomGeometry";
 
@@ -77,9 +79,11 @@ export function RoomDimensionsPanel({
     index: number;
     value: string;
   } | null>(null);
+  const [rectifiedNotice, setRectifiedNotice] = useState(false);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const wallInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
+  const rectifiedTimerRef = useRef<number | null>(null);
   const lockedFrameRef = useRef<{
     minX: number;
     minZ: number;
@@ -307,23 +311,44 @@ export function RoomDimensionsPanel({
       }
     }
 
-    // 3. Custom, chamfer, or alcove: extend/shorten endpoint B along wall direction
-    const aIdx = seg.index;
-    const bIdx = (seg.index + 1) % polygon.length;
-    const ptA = polygon[aIdx];
-    const nextBX = Math.max(
-      -550,
-      Math.min(550, Math.round(ptA.xCm + seg.tx * targetLen)),
-    );
-    const nextBZ = Math.max(
-      -550,
-      Math.min(550, Math.round(ptA.zCm + seg.tz * targetLen)),
-    );
-
-    const nextPoly = polygon.map((p, idx) =>
-      idx === bIdx ? { xCm: nextBX, zCm: nextBZ } : { ...p },
+    // 3. Custom, chamfer, or alcove: set exact wall length and automatically rectify
+    // all remaining walls so the room stays crisp, closed, and orthogonal (90°).
+    const nextPoly = updatePolygonWallLengthRectified(
+      polygon,
+      seg.index,
+      targetLen,
     );
     commitCustomPolygon(nextPoly);
+  };
+
+  const handleRectifyRoom = () => {
+    setSelectedVertexIdx(null);
+    setWallDraft(null);
+    if (shapeType === "custom") {
+      const straightened = rectifyRoomPolygonCm(polygon, true);
+      commitCustomPolygon(straightened);
+    } else {
+      // Presets are already orthogonal; ensure clean rounded whole-cm dimensions
+      onUpdateRoom({
+        widthCm: Math.round(room.widthCm),
+        depthCm: Math.round(room.depthCm),
+        cutoutWidthCm:
+          room.cutoutWidthCm !== undefined
+            ? Math.round(room.cutoutWidthCm)
+            : undefined,
+        cutoutDepthCm:
+          room.cutoutDepthCm !== undefined
+            ? Math.round(room.cutoutDepthCm)
+            : undefined,
+      });
+    }
+    setRectifiedNotice(true);
+    if (rectifiedTimerRef.current !== null) {
+      window.clearTimeout(rectifiedTimerRef.current);
+    }
+    rectifiedTimerRef.current = window.setTimeout(() => {
+      setRectifiedNotice(false);
+    }, 1600);
   };
 
   const commitWallDraft = (segIdx: number) => {
@@ -577,13 +602,38 @@ export function RoomDimensionsPanel({
 
           {/* Row 3: Individual Per-Wall Measurements Grid */}
           <div className="bg-white border border-[#dfd9cd] p-2.5 space-y-2">
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-semibold text-[#1c1b18]">
-                Medidas de cada pared (cm)
-              </span>
-              <span className="text-[#756e62]">
-                Pulsa una pared en el plano o edita su longitud exacta
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold text-[#1c1b18] whitespace-nowrap">
+                  Medidas de cada pared (cm)
+                </span>
+                <span className="text-[#756e62] hidden sm:inline truncate">
+                  Al editar, las paredes se enderezan automáticamente a 90°
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRectifyRoom}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  rectifiedNotice
+                    ? "border-[#2d6a4f] bg-[#e9f5ee] text-[#2d6a4f]"
+                    : "border-[#cfc8ba] bg-[#faf8f4] text-[#1c1b18] hover:border-[#1c1b18] hover:bg-[#efece5]"
+                }`}
+                title="Reorganizar y enderezar todas las paredes a ángulos rectos (90°) centrando la planta"
+              >
+                {rectifiedNotice ? (
+                  <>
+                    <Check className="w-3 h-3" />
+                    Planta recta
+                  </>
+                ) : (
+                  <>
+                    <Grid2x2 className="w-3 h-3" />
+                    Reorganizar (90°)
+                  </>
+                )}
+              </button>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
