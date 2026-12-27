@@ -463,8 +463,22 @@ function writeStoredWorkspace(workspace: {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const updatedAt = new Date().toISOString();
   const payload = JSON.stringify({ version: 1, updatedAt, workspace }, null, 2);
-  fs.writeFileSync(tmpFile, payload, "utf8");
-  fs.renameSync(tmpFile, dataFile);
+  try {
+    fs.writeFileSync(tmpFile, payload, "utf8");
+    fs.renameSync(tmpFile, dataFile);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // Ignore cleanup failure
+    }
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EACCES" || code === "EPERM" || code === "EXDEV") {
+      fs.writeFileSync(dataFile, payload, "utf8");
+    } else {
+      throw err;
+    }
+  }
   return updatedAt;
 }
 

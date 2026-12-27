@@ -12,14 +12,18 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      # Ruta DENTRO del contenedor (no pongas aquí /volume1/...; esa ruta va a la izquierda en volumes)
       - DATA_DIR=/app/data
+      # Opcional para NAS (UGOS Pro / Synology): UID y GID del propietario de la carpeta montada
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
       # Opcional: solo necesaria para activar el chatbot Asistente IA (IKEA y Leroy Merlin funcionan sin clave)
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     volumes:
       # Guarda tus habitaciones de forma persistente en el NAS (compartidas entre todos tus dispositivos)
       - nordik_studio_data:/app/data
-      # Alternativa si prefieres carpeta visible en el NAS (asegúrate de que tenga permisos de escritura):
-      # - ./data:/app/data
+      # Alternativa con carpeta visible en tu NAS (izquierda = ruta en el NAS, derecha = siempre /app/data):
+      # - "/volume1/docker/Diseño Habitaciones/data:/app/data"
     healthcheck:
       test:
         [
