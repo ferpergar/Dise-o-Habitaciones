@@ -314,13 +314,24 @@ export function StudioViewport({
         return;
       }
 
+      const toCamX = camera.position.x - controls.target.x;
+      const toCamZ = camera.position.z - controls.target.z;
+      const toCamLen = Math.hypot(toCamX, toCamZ);
+      const camDirX = toCamLen > 1e-4 ? toCamX / toCamLen : 0;
+      const camDirZ = toCamLen > 1e-4 ? toCamZ / toCamLen : 1;
+
       visibleWalls.clear();
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         const dot =
           (camera.position.x - entry.centerX) * entry.outwardX +
           (camera.position.z - entry.centerZ) * entry.outwardZ;
-        const hideWall = dot > 0.12;
+        // In concave rooms (L-shaped, alcoves), keep inner far-side walls full height
+        // and only cutaway walls situated on the camera side of the orbit target.
+        const segAlongCam =
+          (entry.centerX - controls.target.x) * camDirX +
+          (entry.centerZ - controls.target.z) * camDirZ;
+        const hideWall = dot > 0.12 && segAlongCam > -0.05;
         entry.fullGroup.visible = !hideWall;
         entry.cutawayGroup.visible = hideWall;
         if (!hideWall) {
@@ -1090,39 +1101,100 @@ export function StudioViewport({
           .sort((a, b) => b.lengthCm - a.lengthCm)[0]
       : undefined;
 
+    const createMiteredPrismGeometry = (
+      ptsXZ: Array<{ x: number; z: number }>,
+      heightM: number,
+      yOffsetM = 0,
+    ): THREE.ExtrudeGeometry => {
+      // Ensure counter-clockwise winding in (x, -z) shape coordinates so normals always point outward
+      let area2 = 0;
+      for (let i = 0; i < ptsXZ.length; i++) {
+        const a = ptsXZ[i];
+        const b = ptsXZ[(i + 1) % ptsXZ.length];
+        area2 += a.x * -b.z - b.x * -a.z;
+      }
+      const ordered = area2 < 0 ? [...ptsXZ].reverse() : ptsXZ;
+
+      const shape = new THREE.Shape();
+      ordered.forEach((pt, idx) => {
+        if (idx === 0) shape.moveTo(pt.x, -pt.z);
+        else shape.lineTo(pt.x, -pt.z);
+      });
+      shape.closePath();
+
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: heightM,
+        bevelEnabled: false,
+      });
+      geo.rotateX(-Math.PI / 2);
+      if (yOffsetM !== 0) {
+        geo.translate(0, yOffsetM, 0);
+      }
+      return geo;
+    };
+
+    // Precompute exact mitered corner vertices so convex (90°) and concave (270° L-room)
+    // walls and baseboards meet cleanly on a 45° seam with zero overlap or inward protrusion.
+    const segCount = wallSegments.length;
+    const innerCornersM = wallSegments.map((seg) => ({
+      x: seg.a.xCm * CM_TO_M,
+      z: seg.a.zCm * CM_TO_M,
+    }));
+    const outerCornersM: Array<{ x: number; z: number }> = [];
+    const baseboardCornersM: Array<{ x: number; z: number }> = [];
+
+    for (let i = 0; i < segCount; i++) {
+      const prev = wallSegments[(i - 1 + segCount) % segCount];
+      const curr = wallSegments[i];
+      const p = innerCornersM[i];
+      const bx = prev.outwardX + curr.outwardX;
+      const bz = prev.outwardZ + curr.outwardZ;
+      const denom = Math.max(
+        0.25,
+        1 + prev.outwardX * curr.outwardX + prev.outwardZ * curr.outwardZ,
+      );
+      const wallMiterScale = Math.min(wallT / denom, wallT * 3);
+      const bbMiterScale = Math.min(bbD / denom, bbD * 3);
+
+      outerCornersM.push({
+        x: p.x + bx * wallMiterScale,
+        z: p.z + bz * wallMiterScale,
+      });
+      baseboardCornersM.push({
+        x: p.x - bx * bbMiterScale,
+        z: p.z - bz * bbMiterScale,
+      });
+    }
+
     const nextCutawayEntries: WallCutawayEntry[] = [];
 
-    for (const seg of wallSegments) {
-      const lenM = seg.lengthCm * CM_TO_M;
-      const mx = ((seg.a.xCm + seg.b.xCm) * 0.5) * CM_TO_M;
-      const mz = ((seg.a.zCm + seg.b.zCm) * 0.5) * CM_TO_M;
-      const rotY = Math.atan2(-seg.tz, seg.tx);
-      const wallPosX = mx + seg.outwardX * (wallT * 0.5);
-      const wallPosZ = mz + seg.outwardZ * (wallT * 0.5);
+    for (let i = 0; i < segCount; i++) {
+      const seg = wallSegments[i];
+      const nextIdx = (i + 1) % segCount;
+      const pA = innerCornersM[i];
+      const pB = innerCornersM[nextIdx];
+      const qA = outerCornersM[i];
+      const qB = outerCornersM[nextIdx];
+      const iA = baseboardCornersM[i];
+      const iB = baseboardCornersM[nextIdx];
+      const mx = (pA.x + pB.x) * 0.5;
+      const mz = (pA.z + pB.z) * 0.5;
       const wallMat = wallMaterials[seg.colorWallId];
 
-      // Full-height wall group
+      // Full-height mitered wall group
       const fullGroup = new THREE.Group();
       const wallMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(lenM + wallT, rh, wallT),
+        createMiteredPrismGeometry([pA, pB, qB, qA], rh, 0),
         wallMat,
       );
-      wallMesh.position.set(wallPosX, rh * 0.5, wallPosZ);
-      wallMesh.rotation.y = rotY;
       wallMesh.receiveShadow = true;
       fullGroup.add(wallMesh);
 
       if (baseboardMat) {
         const bbMesh = new THREE.Mesh(
-          new THREE.BoxGeometry(lenM, bbH, bbD),
+          createMiteredPrismGeometry([pA, iA, iB, pB], bbH, 0),
           baseboardMat,
         );
-        bbMesh.position.set(
-          mx + seg.inwardX * (bbD * 0.5),
-          bbH * 0.5,
-          mz + seg.inwardZ * (bbD * 0.5),
-        );
-        bbMesh.rotation.y = rotY;
         fullGroup.add(bbMesh);
       }
 
@@ -1137,54 +1209,44 @@ export function StudioViewport({
           opacity: 0.72,
         });
         const inset = 0.08;
-        const pA = new THREE.Vector3(
-          seg.a.xCm * CM_TO_M + seg.tx * inset + seg.inwardX * 0.008,
+        const gA = new THREE.Vector3(
+          pA.x + seg.tx * inset + seg.inwardX * 0.008,
           guideY,
-          seg.a.zCm * CM_TO_M + seg.tz * inset + seg.inwardZ * 0.008,
+          pA.z + seg.tz * inset + seg.inwardZ * 0.008,
         );
-        const pB = new THREE.Vector3(
-          seg.b.xCm * CM_TO_M - seg.tx * inset + seg.inwardX * 0.008,
+        const gB = new THREE.Vector3(
+          pB.x - seg.tx * inset + seg.inwardX * 0.008,
           guideY,
-          seg.b.zCm * CM_TO_M - seg.tz * inset + seg.inwardZ * 0.008,
+          pB.z - seg.tz * inset + seg.inwardZ * 0.008,
         );
 
-        const geo = new THREE.BufferGeometry().setFromPoints([pA, pB]);
+        const geo = new THREE.BufferGeometry().setFromPoints([gA, gB]);
         const line = new THREE.Line(geo, lineMat);
         line.computeLineDistances();
         fullGroup.add(line);
       }
 
-      // Crisp 22 cm architectural cutaway stub shown when camera is behind this wall
+      // Crisp 22 cm mitered architectural cutaway stub shown when camera is behind this wall
       const cutawayGroup = new THREE.Group();
       cutawayGroup.visible = false;
       const stubMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(lenM + wallT, cutH, wallT),
+        createMiteredPrismGeometry([pA, pB, qB, qA], cutH, 0),
         wallMat,
       );
-      stubMesh.position.set(wallPosX, cutH * 0.5, wallPosZ);
-      stubMesh.rotation.y = rotY;
       stubMesh.receiveShadow = true;
       cutawayGroup.add(stubMesh);
 
       const capMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(lenM + wallT + 0.004, 0.012, wallT + 0.004),
+        createMiteredPrismGeometry([pA, pB, qB, qA], 0.012, cutH),
         cutCapMat,
       );
-      capMesh.position.set(wallPosX, cutH + 0.006, wallPosZ);
-      capMesh.rotation.y = rotY;
       cutawayGroup.add(capMesh);
 
       if (baseboardMat) {
         const bbStub = new THREE.Mesh(
-          new THREE.BoxGeometry(lenM, bbH, bbD),
+          createMiteredPrismGeometry([pA, iA, iB, pB], bbH, 0),
           baseboardMat,
         );
-        bbStub.position.set(
-          mx + seg.inwardX * (bbD * 0.5),
-          bbH * 0.5,
-          mz + seg.inwardZ * (bbD * 0.5),
-        );
-        bbStub.rotation.y = rotY;
         cutawayGroup.add(bbStub);
       }
 

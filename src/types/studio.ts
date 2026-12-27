@@ -8,7 +8,7 @@ export type CameraPreset =
   | "wall-east"
   | "top";
 
-export type StudioTab = "room" | "walls" | "catalog" | "ar";
+export type StudioTab = "room" | "walls" | "catalog" | "assistant" | "ar";
 
 export type FurnitureCategory =
   | "sofa"
@@ -208,3 +208,63 @@ export interface WorkspaceState {
   activeRoomId: string;
   rooms: RoomProject[];
 }
+
+export type AiActionType =
+  | "add_furniture"
+  | "add_frame"
+  | "add_architecture"
+  | "paint_wall"
+  | "set_floor_tone"
+  | "remove_item"
+  | "clear_furniture"
+  | "clear_frames";
+
+export interface AiRoomAction {
+  type: AiActionType;
+  label: string;
+  catalogId?: string;
+  name?: string;
+  series?: string;
+  retailer?: RetailerName;
+  category?: FurnitureCategory;
+  widthCm?: number;
+  depthCm?: number;
+  heightCm?: number;
+  xCm?: number;
+  zCm?: number;
+  rotationDeg?: number;
+  colorHex?: string;
+  priceEur?: number;
+  wall?: WallId;
+  wallTarget?: WallId | "all";
+  offsetXCm?: number;
+  centerYCm?: number;
+  finish?: FrameFinish;
+  motif?: ArtworkMotif;
+  hasMat?: boolean;
+  archKind?: ArchitecturalKind;
+  floorTone?: RoomConfig["floorTone"];
+  targetType?: "furniture" | "frame" | "architecture";
+  targetId?: string;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: number;
+  actions?: AiRoomAction[];
+  autoApplied?: boolean;
+  applied?: boolean;
+  appliedActionIndices?: number[];
+  summary?: string;
+  canUndo?: boolean;
+}
+
+export interface AiChatResponse {
+  reply: string;
+  autoApply: boolean;
+  summary: string;
+  actions: AiRoomAction[];
+}
+

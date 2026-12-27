@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { GoogleGenAI } from "@google/genai";
 import express from "express";
 import fs from "fs";
 import http from "http";
@@ -555,6 +556,375 @@ function searchLeroyLocalCatalog(
   }));
 }
 
+const VALID_WALL_IDS = new Set(["north", "south", "west", "east"]);
+const VALID_FURNITURE_CATEGORIES = new Set([
+  "sofa",
+  "table",
+  "sideboard",
+  "bookshelf",
+  "bed",
+  "chair",
+  "lamp",
+  "plant",
+  "rug",
+]);
+const VALID_FRAME_FINISHES = new Set(["oak", "black", "white", "walnut", "gold"]);
+const VALID_ARTWORK_MOTIFS = new Set([
+  "bauhaus",
+  "horizon",
+  "botanical",
+  "arches",
+  "monochrome",
+  "nordic-grid",
+]);
+const VALID_ARCH_KINDS = new Set([
+  "window",
+  "french-window",
+  "radiator",
+  "door",
+  "column",
+  "round-column",
+  "partition",
+  "outlet",
+]);
+const VALID_FLOOR_TONES = new Set(["oak-natural", "oak-light", "ash-grey"]);
+const VALID_RETAILERS = new Set(["IKEA", "Leroy Merlin", "Estudio"]);
+const VALID_ACTION_TYPES = new Set([
+  "add_furniture",
+  "add_frame",
+  "add_architecture",
+  "paint_wall",
+  "set_floor_tone",
+  "remove_item",
+  "clear_furniture",
+  "clear_frames",
+]);
+
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function sanitizeAiActions(rawActions: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawActions)) return [];
+  const cleaned: Array<Record<string, unknown>> = [];
+
+  for (const item of rawActions.slice(0, 14)) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const type = typeof raw.type === "string" ? raw.type.trim() : "";
+    if (!VALID_ACTION_TYPES.has(type)) continue;
+
+    const label =
+      typeof raw.label === "string" && raw.label.trim()
+        ? raw.label.trim().slice(0, 120)
+        : type;
+
+    if (type === "add_furniture") {
+      const category =
+        typeof raw.category === "string" && VALID_FURNITURE_CATEGORIES.has(raw.category)
+          ? raw.category
+          : "table";
+      const retailer =
+        typeof raw.retailer === "string" && VALID_RETAILERS.has(raw.retailer)
+          ? raw.retailer
+          : "IKEA";
+      const action: Record<string, unknown> = {
+        type,
+        label,
+        name:
+          typeof raw.name === "string" && raw.name.trim()
+            ? raw.name.trim().slice(0, 90)
+            : label,
+        series:
+          typeof raw.series === "string" && raw.series.trim()
+            ? raw.series.trim().slice(0, 50)
+            : "Estudio",
+        retailer,
+        category,
+        widthCm: clampInt(raw.widthCm, 25, 320, 120),
+        depthCm: clampInt(raw.depthCm, 20, 260, 70),
+        heightCm: clampInt(raw.heightCm, 2, 240, category === "rug" ? 2 : 75),
+        xCm: clampInt(raw.xCm, -550, 550, 0),
+        zCm: clampInt(raw.zCm, -550, 550, 0),
+        rotationDeg: ((clampInt(raw.rotationDeg, -360, 360, 0) % 360) + 360) % 360,
+        colorHex: sanitizeHexColor(raw.colorHex, "#d6cab8"),
+        priceEur: Math.max(0, Math.min(9999, Math.round((Number(raw.priceEur) || 149) * 100) / 100)),
+      };
+      if (typeof raw.catalogId === "string" && raw.catalogId.trim()) {
+        action.catalogId = raw.catalogId.trim().slice(0, 80);
+      }
+      cleaned.push(action);
+    } else if (type === "add_frame") {
+      const wall =
+        typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)
+          ? raw.wall
+          : "north";
+      const finish =
+        typeof raw.finish === "string" && VALID_FRAME_FINISHES.has(raw.finish)
+          ? raw.finish
+          : "oak";
+      const motif =
+        typeof raw.motif === "string" && VALID_ARTWORK_MOTIFS.has(raw.motif)
+          ? raw.motif
+          : "bauhaus";
+      const action: Record<string, unknown> = {
+        type,
+        label,
+        name:
+          typeof raw.name === "string" && raw.name.trim()
+            ? raw.name.trim().slice(0, 90)
+            : label,
+        wall,
+        widthCm: clampInt(raw.widthCm, 18, 160, 50),
+        heightCm: clampInt(raw.heightCm, 18, 160, 70),
+        offsetXCm: clampInt(raw.offsetXCm, -450, 450, 0),
+        centerYCm: clampInt(raw.centerYCm, 65, 225, 145),
+        finish,
+        motif,
+        hasMat: typeof raw.hasMat === "boolean" ? raw.hasMat : true,
+        priceEur: Math.max(0, Math.min(1500, Math.round((Number(raw.priceEur) || 24.99) * 100) / 100)),
+      };
+      if (typeof raw.catalogId === "string" && raw.catalogId.trim()) {
+        action.catalogId = raw.catalogId.trim().slice(0, 80);
+      }
+      cleaned.push(action);
+    } else if (type === "add_architecture") {
+      const archKind =
+        typeof raw.archKind === "string" && VALID_ARCH_KINDS.has(raw.archKind)
+          ? raw.archKind
+          : "window";
+      const wall =
+        typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)
+          ? raw.wall
+          : "north";
+      cleaned.push({
+        type,
+        label,
+        archKind,
+        name:
+          typeof raw.name === "string" && raw.name.trim()
+            ? raw.name.trim().slice(0, 80)
+            : label,
+        wall,
+        widthCm: clampInt(raw.widthCm, 14, 340, archKind === "door" ? 82 : archKind === "radiator" ? 90 : 140),
+        depthCm: clampInt(raw.depthCm, 4, 120, archKind === "column" || archKind === "round-column" ? 36 : 12),
+        heightCm: clampInt(raw.heightCm, 12, 280, archKind === "door" ? 203 : archKind === "radiator" ? 60 : 125),
+        offsetXCm: clampInt(raw.offsetXCm, -450, 450, 0),
+        centerYCm: clampInt(raw.centerYCm, 20, 220, archKind === "door" ? 102 : archKind === "radiator" ? 44 : 145),
+        xCm: clampInt(raw.xCm, -500, 500, 0),
+        zCm: clampInt(raw.zCm, -500, 500, 0),
+        rotationDeg: ((clampInt(raw.rotationDeg, -360, 360, 0) % 360) + 360) % 360,
+        colorHex: sanitizeHexColor(raw.colorHex, "#f5f4f0"),
+      });
+    } else if (type === "paint_wall") {
+      const wallTarget =
+        raw.wallTarget === "all" ||
+        (typeof raw.wallTarget === "string" && VALID_WALL_IDS.has(raw.wallTarget))
+          ? raw.wallTarget
+          : typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)
+            ? raw.wall
+            : "all";
+      cleaned.push({
+        type,
+        label,
+        wallTarget,
+        colorHex: sanitizeHexColor(raw.colorHex, "#f3f1eb"),
+      });
+    } else if (type === "set_floor_tone") {
+      const floorTone =
+        typeof raw.floorTone === "string" && VALID_FLOOR_TONES.has(raw.floorTone)
+          ? raw.floorTone
+          : "oak-natural";
+      cleaned.push({ type, label, floorTone });
+    } else if (type === "remove_item") {
+      const targetType =
+        raw.targetType === "furniture" ||
+        raw.targetType === "frame" ||
+        raw.targetType === "architecture"
+          ? raw.targetType
+          : null;
+      const targetId =
+        typeof raw.targetId === "string" ? raw.targetId.trim().slice(0, 120) : "";
+      if (targetType && targetId) {
+        cleaned.push({ type, label, targetType, targetId });
+      }
+    } else if (type === "clear_furniture") {
+      cleaned.push({ type, label });
+    } else if (type === "clear_frames") {
+      const action: Record<string, unknown> = { type, label };
+      if (typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)) {
+        action.wall = raw.wall;
+      }
+      cleaned.push(action);
+    }
+  }
+
+  return cleaned;
+}
+
+const AI_CHAT_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    reply: {
+      type: "string",
+      description:
+        "Respuesta breve y natural en español explicando la propuesta de interiorismo, la distribución o los cambios aplicados.",
+    },
+    autoApply: {
+      type: "boolean",
+      description:
+        "true si el usuario pide explícitamente añadir, colocar, amueblar, decorar, pintar o quitar elementos en el plano; false si solo pide ideas, consejos o propuestas para revisar primero.",
+    },
+    summary: {
+      type: "string",
+      description:
+        "Resumen corto de 1 línea de las acciones propuestas o aplicadas (ej. 'Salón nórdico con sofá, alfombra y mesa de centro').",
+    },
+    actions: {
+      type: "array",
+      description:
+        "Lista ordenada de acciones concretas sobre la estancia activa (muebles, cuadros, elementos arquitectónicos, pintura, suelo o eliminaciones).",
+      items: {
+        type: "object",
+        properties: {
+          type: {
+            type: "string",
+            enum: [
+              "add_furniture",
+              "add_frame",
+              "add_architecture",
+              "paint_wall",
+              "set_floor_tone",
+              "remove_item",
+              "clear_furniture",
+              "clear_frames",
+            ],
+          },
+          label: { type: "string" },
+          catalogId: { type: "string" },
+          name: { type: "string" },
+          series: { type: "string" },
+          retailer: { type: "string", enum: ["IKEA", "Leroy Merlin", "Estudio"] },
+          category: {
+            type: "string",
+            enum: [
+              "sofa",
+              "table",
+              "sideboard",
+              "bookshelf",
+              "bed",
+              "chair",
+              "lamp",
+              "plant",
+              "rug",
+            ],
+          },
+          widthCm: { type: "number" },
+          depthCm: { type: "number" },
+          heightCm: { type: "number" },
+          xCm: { type: "number" },
+          zCm: { type: "number" },
+          rotationDeg: { type: "number" },
+          colorHex: { type: "string" },
+          priceEur: { type: "number" },
+          wall: { type: "string", enum: ["north", "south", "west", "east"] },
+          wallTarget: {
+            type: "string",
+            enum: ["north", "south", "west", "east", "all"],
+          },
+          offsetXCm: { type: "number" },
+          centerYCm: { type: "number" },
+          finish: {
+            type: "string",
+            enum: ["oak", "black", "white", "walnut", "gold"],
+          },
+          motif: {
+            type: "string",
+            enum: [
+              "bauhaus",
+              "horizon",
+              "botanical",
+              "arches",
+              "monochrome",
+              "nordic-grid",
+            ],
+          },
+          hasMat: { type: "boolean" },
+          archKind: {
+            type: "string",
+            enum: [
+              "window",
+              "french-window",
+              "radiator",
+              "door",
+              "column",
+              "round-column",
+              "partition",
+              "outlet",
+            ],
+          },
+          floorTone: {
+            type: "string",
+            enum: ["oak-natural", "oak-light", "ash-grey"],
+          },
+          targetType: {
+            type: "string",
+            enum: ["furniture", "frame", "architecture"],
+          },
+          targetId: { type: "string" },
+        },
+        required: ["type", "label"],
+      },
+    },
+  },
+  required: ["reply", "autoApply", "summary", "actions"],
+};
+
+async function runGeminiInteractionWithRetry(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI["interactions"]["create"]>[0],
+  maxAttempts = 3,
+) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await ai.interactions.create(params);
+    } catch (err) {
+      lastError = err;
+      const status =
+        typeof (err as { status?: unknown })?.status === "number"
+          ? (err as { status: number }).status
+          : 0;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient =
+        status === 429 ||
+        status === 503 ||
+        msg.includes("429") ||
+        msg.includes("503") ||
+        msg.includes("UNAVAILABLE") ||
+        msg.includes("RESOURCE_EXHAUSTED");
+      if (!isTransient || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+    }
+  }
+  throw lastError;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -734,6 +1104,189 @@ async function startServer() {
       notice:
         "Catálogo de referencia local de Leroy Merlin (sin API ni cuotas). Pulsa 'Ver ficha' para abrir el buscador oficial en leroymerlin.es.",
     });
+  });
+
+  // Server-side Gemini interior design chatbot with structured floorplan actions
+  app.post("/api/ai/chat", async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(503).json({
+        error:
+          "El asistente de IA requiere configurar la variable de entorno GEMINI_API_KEY en el servidor.",
+      });
+      return;
+    }
+
+    const rawMessage =
+      typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    if (!rawMessage) {
+      res.status(400).json({ error: "Escribe un mensaje para el asistente." });
+      return;
+    }
+    if (rawMessage.length > 1500) {
+      res
+        .status(400)
+        .json({ error: "El mensaje no puede superar los 1500 caracteres." });
+      return;
+    }
+
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const safeHistory = rawHistory
+      .slice(-10)
+      .filter(
+        (m: unknown): m is { role: "user" | "assistant"; content: string } =>
+          Boolean(
+            m &&
+              typeof m === "object" &&
+              ((m as { role?: unknown }).role === "user" ||
+                (m as { role?: unknown }).role === "assistant") &&
+              typeof (m as { content?: unknown }).content === "string",
+          ),
+      )
+      .map((m: { role: "user" | "assistant"; content: string }) => ({
+        role: m.role,
+        content: m.content.trim().slice(0, 700),
+      }))
+      .filter((m: { content: string }) => m.content.length > 0);
+
+    const roomContextJson = JSON.stringify(req.body?.roomContext ?? {}).slice(
+      0,
+      9000,
+    );
+    const catalogSummaryJson = JSON.stringify(
+      req.body?.catalogSummary ?? [],
+    ).slice(0, 12000);
+
+    const systemInstruction = `Eres un arquitecto de interiores experto en diseño escandinavo y mediterráneo moderno trabajando dentro de Nordik Studio AR.
+Respondes SIEMPRE en español natural, cercano y conciso (2-4 frases en "reply"), con criterios reales de circulación, proporción, iluminación y estética.
+
+SISTEMA DE COORDENADAS DEL PLANO 3D (en centímetros):
+- Centro geométrico aproximado en (xCm: 0, zCm: 0).
+- Eje X: negativo = Oeste (izquierda), positivo = Este (derecha).
+- Eje Z: negativo = Norte (pared del fondo), positivo = Sur (pared frontal).
+- Rotación en suelo (rotationDeg): 0° = el frente del mueble mira hacia el Sur (+Z, ideal para sofá/cama/aparador pegados a la pared Norte); 180° = mira hacia el Norte (-Z); 90° = mira hacia el Este (+X, ideal pegado a la pared Oeste); 270° = mira hacia el Oeste (-X, ideal pegado a la pared Este).
+- Para habitaciones en L, chaflán o polígono: coloca TODOS los muebles estrictamente dentro de los vértices floorPolygonCm de la estancia, evitando la zona recortada y dejando al menos 20 cm respecto a paredes y 60 cm de paso libre.
+- Para cuadros y elementos en pared (add_frame / add_architecture de pared): indica "wall" ("north" | "south" | "west" | "east"), "offsetXCm" dentro de [-spanCm/2 + ancho/2, +spanCm/2 - ancho/2], y "centerYCm" (cuadros a ~145 cm, ventanas ~145 cm, puertas ~102 cm, radiadores ~44 cm, enchufes ~35 cm).
+
+REGLAS DE CATÁLOGO Y ACCIONES:
+- Prioriza productos reales del catálogo adjunto (catalogSummary) indicando su "catalogId" exacto, nombre, tienda, medidas y precio cuando encajen con lo pedido. Si el usuario pide algo especial que no está en el catálogo, créalo con medidas y precio realistas usando retailer "Estudio".
+- Si el usuario pide incorporar, añadir, poner, colocar, amueblar, redecorar, pintar, cambiar suelo o quitar elementos en la estancia: pon "autoApply": true y genera las acciones exactas.
+- Si el usuario solo pide ideas, sugerencias, propuestas o consejo sin ordenar todavía cambios: pon "autoApply": false, explica tu propuesta en "reply" y aun así rellena "actions" con los muebles/cambios concretos recomendados para que el usuario pueda incorporarlos con un solo clic.
+- Si el usuario pide vaciar y reamueblar desde cero, incluye primero "clear_furniture" (y opcionalmente "clear_frames") antes de los nuevos "add_furniture".
+- Para quitar un elemento concreto existente, usa "remove_item" con su "targetType" y su "targetId" exacto del contexto actual.
+- Evita solapar muebles nuevos con muebles existentes que no vayas a eliminar.
+- Usa colores hex válidos (#rrggbb) acordes a la paleta nórdica/cálida o a lo pedido por el usuario.
+
+ESTADO ACTUAL DE LA ESTANCIA ACTIVA:
+${roomContextJson}
+
+CATÁLOGO DE REFERENCIA (IKEA y Leroy Merlin):
+${catalogSummaryJson}`;
+
+    const historyLines = safeHistory.map(
+      (turn: { role: "user" | "assistant"; content: string }) =>
+        `${turn.role === "user" ? "Usuario" : "Diseñador IA"}: ${turn.content}`,
+    );
+    const fullInput =
+      historyLines.length > 0
+        ? `Conversación previa en esta estancia:\n${historyLines.join("\n")}\n\nNuevo mensaje del usuario:\n${rawMessage}`
+        : rawMessage;
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+
+      const interaction = await runGeminiInteractionWithRetry(ai, {
+        model: "gemini-helium",
+        input: fullInput,
+        system_instruction: systemInstruction,
+        generation_config: { thinking_level: "low" },
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: AI_CHAT_RESPONSE_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawText =
+        "output_text" in interaction &&
+        typeof interaction.output_text === "string"
+          ? interaction.output_text.trim()
+          : "";
+      if (!rawText) {
+        res.status(502).json({
+          error: "El asistente de IA devolvió una respuesta vacía. Inténtalo de nuevo.",
+        });
+        return;
+      }
+
+      const jsonText = rawText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      } catch {
+        res.status(502).json({
+          error:
+            "No se pudo interpretar la respuesta estructurada de la IA. Inténtalo de nuevo.",
+        });
+        return;
+      }
+
+      const reply =
+        typeof parsed.reply === "string" && parsed.reply.trim()
+          ? parsed.reply.trim()
+          : "Aquí tienes mi propuesta para esta estancia.";
+      const actions = sanitizeAiActions(parsed.actions);
+      const autoApply = Boolean(parsed.autoApply) && actions.length > 0;
+      const summary =
+        typeof parsed.summary === "string" && parsed.summary.trim()
+          ? parsed.summary.trim().slice(0, 140)
+          : actions.length > 0
+            ? `${actions.length} cambios propuestos para la estancia`
+            : "";
+
+      res.json({
+        reply,
+        autoApply,
+        summary,
+        actions,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const status =
+        typeof (error as { status?: unknown })?.status === "number"
+          ? (error as { status: number }).status
+          : 0;
+      console.error(`Error en /api/ai/chat: ${msg}`);
+
+      if (status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+        res.status(429).json({
+          error:
+            "El asistente de IA está temporalmente saturado (límite de cuota). Espera unos segundos e inténtalo de nuevo.",
+        });
+        return;
+      }
+      if (status === 401 || status === 403 || msg.includes("API_KEY_INVALID")) {
+        res.status(503).json({
+          error:
+            "La clave GEMINI_API_KEY configurada en el servidor no es válida o no tiene permisos.",
+        });
+        return;
+      }
+
+      res.status(502).json({
+        error:
+          "No se pudo conectar con el asistente de interiorismo IA en este momento.",
+      });
+    }
   });
 
   // Unmatched API routes return JSON 404 rather than index.html

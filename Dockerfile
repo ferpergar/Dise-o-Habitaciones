@@ -16,7 +16,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 RUN npm init -y >/dev/null 2>&1 \
-  && npm install --no-audit --no-fund express@^4.21.2 dotenv@^17.2.3 \
+  && npm install --no-audit --no-fund express@^4.21.2 dotenv@^17.2.3 @google/genai@^2.4.0 \
   && npm cache clean --force
 
 COPY --from=builder --chown=node:node /app/dist ./dist

@@ -18,8 +18,10 @@ import {
   RotateCw,
   Ruler,
   ShoppingBag,
+  Sparkles,
   Trash2,
 } from "lucide-react";
+import { AiAssistantPanel } from "./components/AiAssistantPanel";
 import { ArCameraOverlay } from "./components/ArCameraOverlay";
 import { ArchitecturePanel } from "./components/ArchitecturePanel";
 import { BudgetModal } from "./components/BudgetModal";
@@ -30,12 +32,21 @@ import {
   type SelectableEntity,
 } from "./components/StudioViewport";
 import { WallDesignerPanel } from "./components/WallDesignerPanel";
-import { getShapeDisplayLabel } from "./utils/roomGeometry";
-import type {
-  CatalogFrameProduct,
-  CatalogFurnitureProduct,
+import {
+  clampPointToPolygonCm,
+  computePolygonAreaSqM,
+  computePolygonBoundsCm,
+  getRoomFloorPolygonCm,
+  getShapeDisplayLabel,
+  getWallMountAnchor,
+} from "./utils/roomGeometry";
+import {
+  CURATED_CATALOG,
+  type CatalogFrameProduct,
+  type CatalogFurnitureProduct,
 } from "./data/catalog";
 import {
+  ARCHITECTURAL_TEMPLATES,
   ARTWORK_MOTIFS,
   FURNITURE_TEMPLATES,
   GALLERY_PRESETS,
@@ -49,6 +60,9 @@ import {
   type ArchitecturalTemplate,
 } from "./data/standards";
 import type {
+  AiChatMessage,
+  AiChatResponse,
+  AiRoomAction,
   ArchitecturalElement,
   CameraPreset,
   FrameFinish,
@@ -172,6 +186,16 @@ export default function App() {
     sizeLabel?: string;
     finish?: string;
   } | null>(null);
+  const [aiMessagesByRoom, setAiMessagesByRoom] = useState<
+    Record<string, AiChatMessage[]>
+  >({});
+  const [aiLoadingRoomId, setAiLoadingRoomId] = useState<string | null>(null);
+  const [aiErrorByRoom, setAiErrorByRoom] = useState<
+    Record<string, string | null>
+  >({});
+  const [aiUndoSnapshots, setAiUndoSnapshots] = useState<
+    Record<string, { roomId: string; snapshot: RoomProject }>
+  >({});
 
   const activeRoom = useMemo(
     () =>
@@ -854,6 +878,589 @@ export default function App() {
     updateActiveRoomProject((r) => ({ ...r, room: { ...r.room, ...patch } }));
   };
 
+  const compactCatalogSummary = useMemo(
+    () =>
+      CURATED_CATALOG.map((item) =>
+        item.kind === "furniture"
+          ? {
+              id: item.id,
+              kind: "furniture",
+              name: item.name,
+              series: item.series,
+              retailer: item.retailer,
+              category: item.category,
+              w: item.widthCm,
+              d: item.depthCm,
+              h: item.heightCm,
+              color: item.colorHex,
+              price: item.priceEur,
+            }
+          : {
+              id: item.id,
+              kind: "frame",
+              name: item.name,
+              series: item.series,
+              retailer: item.retailer,
+              w: item.widthCm,
+              h: item.heightCm,
+              finish: item.finish,
+              motif: item.motif,
+              price: item.priceEur,
+            },
+      ),
+    [],
+  );
+
+  const cloneRoomSnapshot = useCallback(
+    (proj: RoomProject): RoomProject => ({
+      ...proj,
+      room: {
+        ...proj.room,
+        wallColors: { ...proj.room.wallColors },
+        customPolygonCm: proj.room.customPolygonCm
+          ? proj.room.customPolygonCm.map((p) => ({ ...p }))
+          : undefined,
+      },
+      furniture: proj.furniture.map((f) => ({ ...f })),
+      frames: proj.frames.map((f) => ({ ...f })),
+      architecture: proj.architecture.map((a) => ({ ...a })),
+    }),
+    [],
+  );
+
+  const applyAiActionsToRoomProject = useCallback(
+    (proj: RoomProject, actions: AiRoomAction[]): RoomProject => {
+      let nextRoom: RoomConfig = {
+        ...proj.room,
+        wallColors: { ...proj.room.wallColors },
+      };
+      let nextFurniture = [...proj.furniture];
+      let nextFrames = [...proj.frames];
+      let nextArchitecture = [...proj.architecture];
+
+      const floorPoly = getRoomFloorPolygonCm(nextRoom);
+
+      for (const action of actions) {
+        if (action.type === "clear_furniture") {
+          nextFurniture = [];
+        } else if (action.type === "clear_frames") {
+          nextFrames = action.wall
+            ? nextFrames.filter((f) => f.wall !== action.wall)
+            : [];
+        } else if (action.type === "remove_item" && action.targetId) {
+          if (action.targetType === "furniture") {
+            nextFurniture = nextFurniture.filter((f) => f.id !== action.targetId);
+          } else if (action.targetType === "frame") {
+            nextFrames = nextFrames.filter((f) => f.id !== action.targetId);
+          } else if (action.targetType === "architecture") {
+            nextArchitecture = nextArchitecture.filter(
+              (a) => a.id !== action.targetId,
+            );
+          }
+        } else if (action.type === "paint_wall" && action.colorHex) {
+          if (!action.wallTarget || action.wallTarget === "all") {
+            nextRoom = {
+              ...nextRoom,
+              wallColors: {
+                north: action.colorHex,
+                south: action.colorHex,
+                west: action.colorHex,
+                east: action.colorHex,
+              },
+            };
+          } else {
+            nextRoom = {
+              ...nextRoom,
+              wallColors: {
+                ...nextRoom.wallColors,
+                [action.wallTarget]: action.colorHex,
+              },
+            };
+          }
+        } else if (action.type === "set_floor_tone" && action.floorTone) {
+          nextRoom = { ...nextRoom, floorTone: action.floorTone };
+        } else if (action.type === "add_furniture") {
+          const catalogMatch = action.catalogId
+            ? CURATED_CATALOG.find(
+                (c): c is CatalogFurnitureProduct =>
+                  c.kind === "furniture" && c.id === action.catalogId,
+              )
+            : undefined;
+
+          const widthCm = Math.max(
+            25,
+            Math.min(320, Math.round(action.widthCm ?? catalogMatch?.widthCm ?? 120)),
+          );
+          const depthCm = Math.max(
+            20,
+            Math.min(260, Math.round(action.depthCm ?? catalogMatch?.depthCm ?? 70)),
+          );
+          const category = action.category ?? catalogMatch?.category ?? "table";
+          const heightCm = Math.max(
+            2,
+            Math.min(
+              240,
+              Math.round(
+                action.heightCm ??
+                  catalogMatch?.heightCm ??
+                  (category === "rug" ? 2 : 75),
+              ),
+            ),
+          );
+          const marginCm =
+            category === "rug"
+              ? 12
+              : Math.min(42, Math.max(18, Math.round(Math.min(widthCm, depthCm) * 0.32)));
+          const clamped = clampPointToPolygonCm(
+            action.xCm ?? 0,
+            action.zCm ?? 0,
+            floorPoly,
+            marginCm,
+          );
+
+          nextFurniture.push({
+            id: makeId("furn"),
+            name: action.name ?? catalogMatch?.name ?? action.label,
+            series: action.series ?? catalogMatch?.series ?? "Estudio",
+            retailer: action.retailer ?? catalogMatch?.retailer ?? "Estudio",
+            category,
+            widthCm,
+            depthCm,
+            heightCm,
+            xCm: Math.round(clamped.xCm),
+            zCm: Math.round(clamped.zCm),
+            rotationDeg: (((action.rotationDeg ?? 0) % 360) + 360) % 360,
+            colorHex: action.colorHex ?? catalogMatch?.colorHex ?? "#d6cab8",
+            priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 149,
+            productUrl: catalogMatch?.productUrl ?? null,
+          });
+        } else if (action.type === "add_frame") {
+          const catalogMatch = action.catalogId
+            ? CURATED_CATALOG.find(
+                (c): c is CatalogFrameProduct =>
+                  c.kind === "frame" && c.id === action.catalogId,
+              )
+            : undefined;
+          const wall: WallId = action.wall ?? "north";
+          const anchor = getWallMountAnchor(nextRoom, wall);
+          const widthCm = Math.max(
+            18,
+            Math.min(160, Math.round(action.widthCm ?? catalogMatch?.widthCm ?? 50)),
+          );
+          const heightCm = Math.max(
+            18,
+            Math.min(160, Math.round(action.heightCm ?? catalogMatch?.heightCm ?? 70)),
+          );
+          const halfLimit = Math.max(
+            10,
+            Math.round(anchor.spanCm / 2 - Math.max(widthCm, heightCm) / 2 - 8),
+          );
+          const clampedOffset = Math.max(
+            -halfLimit,
+            Math.min(halfLimit, Math.round(action.offsetXCm ?? 0)),
+          );
+          const clampedY = Math.max(
+            65,
+            Math.min(nextRoom.heightCm - 28, Math.round(action.centerYCm ?? 145)),
+          );
+
+          nextFrames.push({
+            id: makeId("frame"),
+            name: action.name ?? catalogMatch?.name ?? action.label,
+            standardCode:
+              catalogMatch?.standardCode ?? `${widthCm}x${heightCm}`,
+            series: catalogMatch?.series ?? "INSPIRE",
+            retailer: catalogMatch?.retailer ?? "Leroy Merlin",
+            wall,
+            widthCm,
+            heightCm,
+            orientation: widthCm > heightCm ? "landscape" : "portrait",
+            offsetXCm: clampedOffset,
+            centerYCm: clampedY,
+            finish: action.finish ?? catalogMatch?.finish ?? "oak",
+            hasMat: action.hasMat ?? catalogMatch?.hasMat ?? true,
+            motif: action.motif ?? catalogMatch?.motif ?? "bauhaus",
+            priceEur: action.priceEur ?? catalogMatch?.priceEur ?? 24.99,
+            priceSource: "referencia",
+            productUrl: catalogMatch?.productUrl ?? null,
+          });
+        } else if (action.type === "add_architecture") {
+          const kind = action.archKind ?? "window";
+          const tpl =
+            ARCHITECTURAL_TEMPLATES.find((t) => t.kind === kind) ??
+            ARCHITECTURAL_TEMPLATES[0];
+          const placement = tpl.placement;
+          const wall: WallId | undefined =
+            placement === "wall" ? (action.wall ?? "north") : undefined;
+
+          const widthCm = Math.max(
+            14,
+            Math.min(340, Math.round(action.widthCm ?? tpl.widthCm)),
+          );
+          const depthCm = Math.max(
+            4,
+            Math.min(120, Math.round(action.depthCm ?? tpl.depthCm)),
+          );
+          const heightCm =
+            kind === "column" || kind === "round-column"
+              ? nextRoom.heightCm
+              : Math.max(12, Math.min(280, Math.round(action.heightCm ?? tpl.heightCm)));
+
+          let offsetXCm = 0;
+          let centerYCm = tpl.defaultCenterYCm;
+          let xCm = 0;
+          let zCm = 0;
+
+          if (placement === "wall" && wall) {
+            const anchor = getWallMountAnchor(nextRoom, wall);
+            const halfLimit = Math.max(
+              10,
+              Math.round(anchor.spanCm / 2 - widthCm / 2 - 10),
+            );
+            offsetXCm = Math.max(
+              -halfLimit,
+              Math.min(halfLimit, Math.round(action.offsetXCm ?? 0)),
+            );
+            centerYCm =
+              kind === "door" || kind === "french-window"
+                ? Math.round(heightCm / 2)
+                : Math.max(
+                    22,
+                    Math.min(
+                      nextRoom.heightCm - 24,
+                      Math.round(action.centerYCm ?? tpl.defaultCenterYCm),
+                    ),
+                  );
+          } else {
+            const clamped = clampPointToPolygonCm(
+              action.xCm ?? 0,
+              action.zCm ?? 0,
+              floorPoly,
+              Math.min(35, Math.round(Math.min(widthCm, depthCm) * 0.4)),
+            );
+            xCm = Math.round(clamped.xCm);
+            zCm = Math.round(clamped.zCm);
+          }
+
+          nextArchitecture.push({
+            id: makeId("arch"),
+            name: action.name ?? tpl.name,
+            kind,
+            placement,
+            wall,
+            widthCm,
+            depthCm,
+            heightCm,
+            offsetXCm,
+            centerYCm,
+            xCm,
+            zCm,
+            rotationDeg: (((action.rotationDeg ?? 0) % 360) + 360) % 360,
+            colorHex: action.colorHex ?? tpl.colorHex,
+          });
+        }
+      }
+
+      return {
+        ...proj,
+        room: nextRoom,
+        furniture: nextFurniture,
+        frames: nextFrames,
+        architecture: nextArchitecture,
+      };
+    },
+    [],
+  );
+
+  const focusCameraForAiActions = useCallback((actions: AiRoomAction[]) => {
+    if (actions.length === 0) return;
+    const onlyWallFrames = actions.every(
+      (a) =>
+        a.type === "add_frame" ||
+        (a.type === "add_architecture" &&
+          a.archKind !== "column" &&
+          a.archKind !== "round-column" &&
+          a.archKind !== "partition"),
+    );
+    if (onlyWallFrames) {
+      const walls = new Set(
+        actions.map((a) => a.wall).filter((w): w is WallId => Boolean(w)),
+      );
+      if (walls.size === 1) {
+        const onlyWall = Array.from(walls)[0];
+        setActiveWall(onlyWall);
+        setCameraPreset(WALL_TO_CAMERA[onlyWall]);
+        return;
+      }
+    }
+    setCameraPreset("perspective");
+  }, []);
+
+  const handleSendAiMessage = async (text: string) => {
+    const targetRoomId = activeRoom.id;
+    const targetRoom = activeRoom;
+    const existingMessages = aiMessagesByRoom[targetRoomId] ?? [];
+
+    const userMsg: AiChatMessage = {
+      id: makeId("ai-u"),
+      role: "user",
+      content: text,
+      timestamp: Date.now(),
+    };
+
+    setAiMessagesByRoom((prev) => ({
+      ...prev,
+      [targetRoomId]: [...(prev[targetRoomId] ?? []), userMsg],
+    }));
+    setAiErrorByRoom((prev) => ({ ...prev, [targetRoomId]: null }));
+    setAiLoadingRoomId(targetRoomId);
+
+    const floorPolygonCm = getRoomFloorPolygonCm(targetRoom.room);
+    const bounds = computePolygonBoundsCm(floorPolygonCm);
+    const roomContext = {
+      roomName: targetRoom.name,
+      shapeType: targetRoom.room.shapeType ?? "rectangle",
+      widthCm: targetRoom.room.widthCm,
+      depthCm: targetRoom.room.depthCm,
+      heightCm: targetRoom.room.heightCm,
+      areaSqM: Number(computePolygonAreaSqM(floorPolygonCm).toFixed(1)),
+      floorPolygonCm,
+      bounds,
+      wallSpansCm: {
+        north: Math.round(getWallMountAnchor(targetRoom.room, "north").spanCm),
+        south: Math.round(getWallMountAnchor(targetRoom.room, "south").spanCm),
+        west: Math.round(getWallMountAnchor(targetRoom.room, "west").spanCm),
+        east: Math.round(getWallMountAnchor(targetRoom.room, "east").spanCm),
+      },
+      wallColors: targetRoom.room.wallColors,
+      floorTone: targetRoom.room.floorTone,
+      existingFurniture: targetRoom.furniture.map((f) => ({
+        id: f.id,
+        name: f.name,
+        category: f.category,
+        w: f.widthCm,
+        d: f.depthCm,
+        h: f.heightCm,
+        xCm: f.xCm,
+        zCm: f.zCm,
+        rotationDeg: f.rotationDeg,
+      })),
+      existingFrames: targetRoom.frames.map((f) => ({
+        id: f.id,
+        name: f.name,
+        wall: f.wall,
+        w: f.widthCm,
+        h: f.heightCm,
+        offsetXCm: f.offsetXCm,
+        centerYCm: f.centerYCm,
+      })),
+      existingArchitecture: targetRoom.architecture.map((a) => ({
+        id: a.id,
+        name: a.name,
+        kind: a.kind,
+        placement: a.placement,
+        wall: a.wall,
+        w: a.widthCm,
+        d: a.depthCm,
+        h: a.heightCm,
+        offsetXCm: a.offsetXCm,
+        xCm: a.xCm,
+        zCm: a.zCm,
+      })),
+    };
+
+    try {
+      const resp = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: text,
+          history: existingMessages.slice(-8).map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          roomContext,
+          catalogSummary: compactCatalogSummary,
+        }),
+      });
+
+      const payload = (await resp.json().catch(() => ({}))) as Partial<AiChatResponse> & {
+        error?: string;
+      };
+
+      if (!resp.ok) {
+        setAiErrorByRoom((prev) => ({
+          ...prev,
+          [targetRoomId]:
+            payload.error ||
+            "No se pudo obtener respuesta del asistente de IA.",
+        }));
+        return;
+      }
+
+      const actions = Array.isArray(payload.actions) ? payload.actions : [];
+      const autoApplied = Boolean(payload.autoApply) && actions.length > 0;
+      const assistantMsgId = makeId("ai-a");
+
+      if (autoApplied) {
+        const snapshot = cloneRoomSnapshot(targetRoom);
+        setAiUndoSnapshots((prev) => ({
+          ...prev,
+          [assistantMsgId]: { roomId: targetRoomId, snapshot },
+        }));
+        setWorkspace((prev) => ({
+          ...prev,
+          rooms: prev.rooms.map((r) =>
+            r.id === targetRoomId ? applyAiActionsToRoomProject(r, actions) : r,
+          ),
+        }));
+        setSelectedEntity(null);
+        focusCameraForAiActions(actions);
+      }
+
+      const assistantMsg: AiChatMessage = {
+        id: assistantMsgId,
+        role: "assistant",
+        content:
+          payload.reply?.trim() || "Aquí tienes mi propuesta para esta estancia.",
+        timestamp: Date.now(),
+        actions,
+        autoApplied,
+        applied: autoApplied,
+        appliedActionIndices: autoApplied ? actions.map((_, idx) => idx) : [],
+        summary: payload.summary ?? "",
+        canUndo: autoApplied,
+      };
+
+      setAiMessagesByRoom((prev) => ({
+        ...prev,
+        [targetRoomId]: [...(prev[targetRoomId] ?? []), assistantMsg],
+      }));
+    } catch {
+      setAiErrorByRoom((prev) => ({
+        ...prev,
+        [targetRoomId]:
+          "Error de conexión con el servidor al consultar al asistente IA.",
+      }));
+    } finally {
+      setAiLoadingRoomId((prev) => (prev === targetRoomId ? null : prev));
+    }
+  };
+
+  const handleApplyAllAiActions = (
+    messageId: string,
+    actions: AiRoomAction[],
+  ) => {
+    if (actions.length === 0) return;
+    const targetRoomId = activeRoom.id;
+    const msg = (aiMessagesByRoom[targetRoomId] ?? []).find(
+      (m) => m.id === messageId,
+    );
+    const alreadyApplied = new Set(msg?.appliedActionIndices ?? []);
+    const remaining = actions.filter((_, idx) => !alreadyApplied.has(idx));
+    if (remaining.length === 0) return;
+
+    if (!aiUndoSnapshots[messageId]) {
+      const snapshot = cloneRoomSnapshot(activeRoom);
+      setAiUndoSnapshots((prev) => ({
+        ...prev,
+        [messageId]: { roomId: targetRoomId, snapshot },
+      }));
+    }
+
+    updateActiveRoomProject((r) => applyAiActionsToRoomProject(r, remaining));
+    setSelectedEntity(null);
+    focusCameraForAiActions(remaining);
+
+    setAiMessagesByRoom((prev) => ({
+      ...prev,
+      [targetRoomId]: (prev[targetRoomId] ?? []).map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              applied: true,
+              appliedActionIndices: actions.map((_, idx) => idx),
+              canUndo: true,
+            }
+          : m,
+      ),
+    }));
+  };
+
+  const handleApplySingleAiAction = (
+    messageId: string,
+    actionIndex: number,
+    action: AiRoomAction,
+  ) => {
+    const targetRoomId = activeRoom.id;
+    if (!aiUndoSnapshots[messageId]) {
+      const snapshot = cloneRoomSnapshot(activeRoom);
+      setAiUndoSnapshots((prev) => ({
+        ...prev,
+        [messageId]: { roomId: targetRoomId, snapshot },
+      }));
+    }
+
+    updateActiveRoomProject((r) => applyAiActionsToRoomProject(r, [action]));
+    setSelectedEntity(null);
+    focusCameraForAiActions([action]);
+
+    setAiMessagesByRoom((prev) => ({
+      ...prev,
+      [targetRoomId]: (prev[targetRoomId] ?? []).map((m) => {
+        if (m.id !== messageId) return m;
+        const nextSet = Array.from(
+          new Set([...(m.appliedActionIndices ?? []), actionIndex]),
+        );
+        const total = m.actions?.length ?? 0;
+        return {
+          ...m,
+          appliedActionIndices: nextSet,
+          applied: total > 0 && nextSet.length >= total,
+          canUndo: true,
+        };
+      }),
+    }));
+  };
+
+  const handleUndoAiMessage = (messageId: string) => {
+    const saved = aiUndoSnapshots[messageId];
+    if (!saved) return;
+
+    setWorkspace((prev) => ({
+      ...prev,
+      rooms: prev.rooms.map((r) =>
+        r.id === saved.roomId ? cloneRoomSnapshot(saved.snapshot) : r,
+      ),
+    }));
+    setSelectedEntity(null);
+    setAiUndoSnapshots((prev) => {
+      const copy = { ...prev };
+      delete copy[messageId];
+      return copy;
+    });
+    setAiMessagesByRoom((prev) => ({
+      ...prev,
+      [saved.roomId]: (prev[saved.roomId] ?? []).map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              applied: false,
+              autoApplied: false,
+              appliedActionIndices: [],
+              canUndo: false,
+            }
+          : m,
+      ),
+    }));
+  };
+
+  const handleClearAiChat = () => {
+    const roomId = activeRoom.id;
+    setAiMessagesByRoom((prev) => ({ ...prev, [roomId]: [] }));
+    setAiErrorByRoom((prev) => ({ ...prev, [roomId]: null }));
+  };
+
   return (
     <div className="relative w-full h-[100dvh] overflow-hidden bg-[#efede8] text-[#1c1b18] flex flex-col">
       {/* Strict 3-Zone Top Bar Contract (Desktop) / Compact Brand + Budget Bar (Mobile) */}
@@ -878,6 +1485,7 @@ export default function App() {
               { id: "room", label: "Estancia 3D" },
               { id: "walls", label: "Paredes y Cuadros" },
               { id: "catalog", label: "Catálogo" },
+              { id: "assistant", label: "Asistente IA" },
               { id: "ar", label: "Vista AR" },
             ] as Array<{ id: StudioTab; label: string }>
           ).map((item) => {
@@ -1420,6 +2028,20 @@ export default function App() {
               />
             )}
 
+            {roomPanelMode === "none" && activeTab === "assistant" && (
+              <AiAssistantPanel
+                activeRoom={activeRoom}
+                messages={aiMessagesByRoom[activeRoom.id] ?? []}
+                loading={aiLoadingRoomId === activeRoom.id}
+                error={aiErrorByRoom[activeRoom.id] ?? null}
+                onSendMessage={handleSendAiMessage}
+                onApplyAllActions={handleApplyAllAiActions}
+                onApplySingleAction={handleApplySingleAiAction}
+                onUndoMessage={handleUndoAiMessage}
+                onClearChat={handleClearAiChat}
+              />
+            )}
+
             {roomPanelMode === "none" && activeTab === "ar" && (
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
                 <p className="text-[#5d574e]">
@@ -1461,12 +2083,13 @@ export default function App() {
         aria-label="Navegación móvil"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#faf9f6] border-t border-[#dcd6ca] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-4 h-[52px]">
+        <div className="grid grid-cols-5 h-[52px]">
           {(
             [
               { id: "room", label: "3D", Icon: Box },
               { id: "walls", label: "Cuadros", Icon: Frame },
               { id: "catalog", label: "Catálogo", Icon: ShoppingBag },
+              { id: "assistant", label: "IA", Icon: Sparkles },
               { id: "ar", label: "Vista AR", Icon: Camera },
             ] as const
           ).map(({ id, label, Icon }) => {
