@@ -16,17 +16,20 @@ import {
   ARCHITECTURAL_TEMPLATES,
   type ArchitecturalTemplate,
 } from "../data/standards";
-import type {
-  ArchitecturalElement,
-  RoomConfig,
-  WallId,
-} from "../types/studio";
-import { getWallMountAnchor } from "../utils/roomGeometry";
+import type { ArchitecturalElement, RoomConfig } from "../types/studio";
+import {
+  computePolygonBoundsCm,
+  getRoomFloorPolygonCm,
+  getRoomWallOptions,
+  getWallMountAnchor,
+  resolveWallSegmentIndex,
+  type RoomWallOption,
+} from "../utils/roomGeometry";
 
 interface ArchitecturePanelProps {
   room: RoomConfig;
-  activeWall: WallId;
-  onChangeActiveWall: (wall: WallId) => void;
+  activeWallIndex: number;
+  onChangeActiveWallIndex: (wallIndex: number) => void;
   elements: ArchitecturalElement[];
   selectedElement: ArchitecturalElement | null;
   onSelectElement: (id: string | null) => void;
@@ -37,17 +40,104 @@ interface ArchitecturePanelProps {
   onClosePanel?: () => void;
 }
 
-const WALL_LABELS: Array<{ id: WallId; label: string; short: string }> = [
-  { id: "north", label: "Norte", short: "N" },
-  { id: "south", label: "Sur", short: "S" },
-  { id: "west", label: "Oeste", short: "O" },
-  { id: "east", label: "Este", short: "E" },
-];
+function MiniWallSelectorSvg({
+  room,
+  wallOptions,
+  selectedWallIndex,
+  onSelectWall,
+}: {
+  room: RoomConfig;
+  wallOptions: RoomWallOption[];
+  selectedWallIndex: number;
+  onSelectWall: (opt: RoomWallOption) => void;
+}) {
+  const polygon = getRoomFloorPolygonCm(room);
+  const bounds = computePolygonBoundsCm(polygon);
+  const svgW = 112;
+  const svgH = 82;
+  const pad = 16;
+  const spanX = Math.max(100, bounds.maxX - bounds.minX);
+  const spanZ = Math.max(100, bounds.maxZ - bounds.minZ);
+  const scale = Math.min((svgW - pad * 2) / spanX, (svgH - pad * 2) / spanZ);
+  const offsetX = (svgW - spanX * scale) * 0.5 - bounds.minX * scale;
+  const offsetZ = (svgH - spanZ * scale) * 0.5 - bounds.minZ * scale;
+
+  const toX = (xCm: number) => xCm * scale + offsetX;
+  const toY = (zCm: number) => zCm * scale + offsetZ;
+
+  const polyPoints = polygon.map((p) => `${toX(p.xCm)},${toY(p.zCm)}`).join(" ");
+
+  return (
+    <svg
+      width={svgW}
+      height={svgH}
+      viewBox={`0 0 ${svgW} ${svgH}`}
+      className="bg-white border border-[#dcd6ca] shrink-0 select-none"
+      aria-label="Plano interactivo de paredes"
+    >
+      <polygon points={polyPoints} fill="#f4efe5" stroke="none" />
+      {wallOptions.map((opt) => {
+        const seg = opt.segment;
+        const x1 = toX(seg.a.xCm);
+        const y1 = toY(seg.a.zCm);
+        const x2 = toX(seg.b.xCm);
+        const y2 = toY(seg.b.zCm);
+        const mx = (x1 + x2) * 0.5;
+        const my = (y1 + y2) * 0.5;
+        const lx = Math.max(10, Math.min(svgW - 10, mx + seg.outwardX * 10));
+        const ly = Math.max(9, Math.min(svgH - 4, my + seg.outwardZ * 10));
+        const isActive = opt.index === selectedWallIndex;
+
+        return (
+          <g
+            key={opt.index}
+            onClick={() => onSelectWall(opt)}
+            className="cursor-pointer"
+          >
+            <title>
+              {opt.label} ({formatCmValue(opt.lengthCm)} cm)
+            </title>
+            {/* Generous invisible hit area for easy tap/click */}
+            <line
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke="transparent"
+              strokeWidth={11}
+            />
+            <line
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke={isActive ? "#b45309" : "#6d675d"}
+              strokeWidth={isActive ? 3.2 : 1.75}
+              strokeLinecap="round"
+            />
+            <text
+              x={lx}
+              y={ly}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              fontSize={8.5}
+              fontWeight={isActive ? 700 : 500}
+              fill={isActive ? "#b45309" : "#5d574e"}
+              style={{ pointerEvents: "none" }}
+            >
+              {opt.code}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
 
 export function ArchitecturePanel({
   room,
-  activeWall,
-  onChangeActiveWall,
+  activeWallIndex,
+  onChangeActiveWallIndex,
   elements,
   selectedElement,
   onSelectElement,
@@ -57,6 +147,14 @@ export function ArchitecturePanel({
   onDeleteElement,
   onClosePanel,
 }: ArchitecturePanelProps) {
+  const wallOptions = getRoomWallOptions(room);
+  const effectiveActiveWallIdx = wallOptions.some(
+    (w) => w.index === activeWallIndex,
+  )
+    ? activeWallIndex
+    : (wallOptions[0]?.index ?? 0);
+  const hasExtraWalls = wallOptions.length > 4;
+
   if (selectedElement) {
     const isWall = selectedElement.placement === "wall";
     const isFloorAnchored =
@@ -66,13 +164,37 @@ export function ArchitecturePanel({
       selectedElement.kind === "column" ||
       selectedElement.kind === "round-column";
     const wall = selectedElement.wall ?? "north";
-    const wallSpanCm = getWallMountAnchor(room, wall).spanCm;
+    const currentWallIndex = resolveWallSegmentIndex(
+      room,
+      wall,
+      selectedElement.wallIndex,
+    );
+    const currentWallOpt =
+      wallOptions.find((w) => w.index === currentWallIndex) ?? wallOptions[0];
+    const wallSpanCm = getWallMountAnchor(room, wall, currentWallIndex).spanCm;
     const maxOffsetCm = Math.max(
-      20,
-      Math.round((wallSpanCm - selectedElement.widthCm) / 2),
+      10,
+      roundCmValue((wallSpanCm - selectedElement.widthCm) / 2),
     );
     const maxFloorX = Math.max(20, Math.round(room.widthCm / 2 - 15));
     const maxFloorZ = Math.max(20, Math.round(room.depthCm / 2 - 15));
+
+    const moveElementToWall = (opt: RoomWallOption) => {
+      const nextMaxOffset = Math.max(
+        0,
+        roundCmValue((opt.lengthCm - selectedElement.widthCm) / 2),
+      );
+      const clampedOffset = Math.max(
+        -nextMaxOffset,
+        Math.min(nextMaxOffset, selectedElement.offsetXCm),
+      );
+      onUpdateElement(selectedElement.id, {
+        wall: opt.wallId,
+        wallIndex: opt.index,
+        offsetXCm: clampedOffset,
+      });
+      onChangeActiveWallIndex(opt.index);
+    };
 
     return (
       <div className="space-y-2">
@@ -93,32 +215,19 @@ export function ArchitecturePanel({
                   ? `${formatCmValue(selectedElement.widthCm)}×${formatCmValue(selectedElement.heightCm)} cm`
                   : `${formatCmValue(selectedElement.widthCm)}×${formatCmValue(selectedElement.depthCm)}×${formatCmValue(selectedElement.heightCm)} cm`}
             </span>
+            {isWall && currentWallOpt && (
+              <>
+                <span className="text-[#8a8377]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-[#8d5211] font-medium whitespace-nowrap">
+                  {currentWallOpt.label}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full pb-0.5 sm:pb-0">
-            {isWall && (
-              <div className="inline-flex border border-[#cfc8ba] bg-white mr-0.5 shrink-0">
-                {WALL_LABELS.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => {
-                      onUpdateElement(selectedElement.id, { wall: w.id });
-                      onChangeActiveWall(w.id);
-                    }}
-                    title={`Mover a pared ${w.label}`}
-                    className={`px-2 sm:px-1.5 py-1 sm:py-0.5 text-[11px] font-medium cursor-pointer ${
-                      wall === w.id
-                        ? "bg-[#1c1b18] text-white"
-                        : "text-[#5d574e] hover:bg-[#efece5]"
-                    }`}
-                  >
-                    {w.short}
-                  </button>
-                ))}
-              </div>
-            )}
-
             <button
               type="button"
               onClick={() =>
@@ -195,6 +304,52 @@ export function ArchitecturePanel({
             </button>
           </div>
         </div>
+
+        {/* All walls switcher for wall-mounted elements (including inner L & custom walls) */}
+        {isWall && (
+          <div className="flex items-center gap-2 bg-[#f6f3ec] border border-[#e3ddd2] px-2 py-1.5">
+            {hasExtraWalls && (
+              <MiniWallSelectorSvg
+                room={room}
+                wallOptions={wallOptions}
+                selectedWallIndex={currentWallIndex}
+                onSelectWall={moveElementToWall}
+              />
+            )}
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="text-[11px] text-[#5d574e]">
+                Pared ({wallOptions.length} disponibles):
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {wallOptions.map((opt) => {
+                  const isActive = opt.index === currentWallIndex;
+                  return (
+                    <button
+                      key={opt.index}
+                      type="button"
+                      onClick={() => moveElementToWall(opt)}
+                      title={`Mover a ${opt.label} (${formatCmValue(opt.lengthCm)} cm)`}
+                      className={`px-2 py-0.5 text-[11px] border whitespace-nowrap cursor-pointer ${
+                        isActive
+                          ? "bg-[#1c1b18] text-white border-[#1c1b18]"
+                          : "bg-white text-[#5d574e] border-[#cfc8ba] hover:border-[#1c1b18]"
+                      }`}
+                    >
+                      <span>{hasExtraWalls ? opt.label : opt.label}</span>
+                      <span
+                        className={`ml-1 font-mono text-[10px] ${
+                          isActive ? "text-[#d4cdc2]" : "text-[#8a8377]"
+                        }`}
+                      >
+                        {formatCmValue(opt.lengthCm)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Dimensions + Color Swatches + Sliders */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] text-[#5d574e]">
@@ -297,7 +452,10 @@ export function ArchitecturePanel({
                   min={-maxOffsetCm}
                   max={maxOffsetCm}
                   step={0.5}
-                  value={selectedElement.offsetXCm}
+                  value={Math.max(
+                    -maxOffsetCm,
+                    Math.min(maxOffsetCm, selectedElement.offsetXCm),
+                  )}
                   onChange={(e) =>
                     onUpdateElement(selectedElement.id, {
                       offsetXCm: Number(e.target.value),
@@ -309,7 +467,8 @@ export function ArchitecturePanel({
 
               {isFloorAnchored ? (
                 <div className="flex items-center text-[11px] text-[#756e62]">
-                  Anclado al suelo ({formatCmValue(selectedElement.heightCm)} cm de alto)
+                  Anclado al suelo ({formatCmValue(selectedElement.heightCm)} cm
+                  de alto)
                 </div>
               ) : (
                 <label className="text-[11px] text-[#5d574e]">
@@ -388,39 +547,67 @@ export function ArchitecturePanel({
 
   return (
     <div className="space-y-2 bg-[#f6f3ec] border border-[#dfd9cd] px-2.5 py-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-1.5">
-          <span className="text-[#5d574e]">Añadir en pared:</span>
-          {WALL_LABELS.map((w) => (
-            <button
-              key={w.id}
-              type="button"
-              onClick={() => onChangeActiveWall(w.id)}
-              className={`px-2 py-0.5 text-xs border whitespace-nowrap cursor-pointer ${
-                activeWall === w.id
-                  ? "bg-[#1c1b18] text-white border-[#1c1b18]"
-                  : "bg-white text-[#5d574e] border-[#cfc8ba]"
-              }`}
-            >
-              {w.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] text-[#756e62] tabular-nums">
-            {elements.length}{" "}
-            {elements.length === 1 ? "elemento" : "elementos"}
-          </span>
-          {onClosePanel && (
-            <button
-              type="button"
-              onClick={onClosePanel}
-              className="px-2 py-0.5 text-xs text-[#6d675d] hover:text-[#1c1b18] cursor-pointer"
-            >
-              Listo
-            </button>
+      <div className="flex items-start justify-between gap-2.5 text-xs">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          {hasExtraWalls && (
+            <MiniWallSelectorSvg
+              room={room}
+              wallOptions={wallOptions}
+              selectedWallIndex={effectiveActiveWallIdx}
+              onSelectWall={(opt) => onChangeActiveWallIndex(opt.index)}
+            />
           )}
+
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-[#5d574e]">
+                Añadir en pared ({wallOptions.length} paredes):
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-[#756e62] tabular-nums">
+                  {elements.length}{" "}
+                  {elements.length === 1 ? "elemento" : "elementos"}
+                </span>
+                {onClosePanel && (
+                  <button
+                    type="button"
+                    onClick={onClosePanel}
+                    className="px-2 py-0.5 text-xs text-[#6d675d] hover:text-[#1c1b18] cursor-pointer"
+                  >
+                    Listo
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              {wallOptions.map((opt) => {
+                const isActive = opt.index === effectiveActiveWallIdx;
+                return (
+                  <button
+                    key={opt.index}
+                    type="button"
+                    onClick={() => onChangeActiveWallIndex(opt.index)}
+                    title={`${opt.label} (${formatCmValue(opt.lengthCm)} cm)`}
+                    className={`px-2 py-0.5 text-xs border whitespace-nowrap cursor-pointer ${
+                      isActive
+                        ? "bg-[#1c1b18] text-white border-[#1c1b18]"
+                        : "bg-white text-[#5d574e] border-[#cfc8ba] hover:border-[#1c1b18]"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span
+                      className={`ml-1 font-mono text-[10px] ${
+                        isActive ? "text-[#d4cdc2]" : "text-[#8a8377]"
+                      }`}
+                    >
+                      {formatCmValue(opt.lengthCm)} cm
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </div>
 

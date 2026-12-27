@@ -54,8 +54,10 @@ export interface ArchitecturalElement {
   name: string;
   kind: ArchitecturalKind;
   placement: "wall" | "floor";
-  /** Wall for wall-mounted elements (window, french-window, radiator, door, outlet) */
+  /** Cardinal wall for wall-mounted elements (window, french-window, radiator, door, outlet) */
   wall?: WallId;
+  /** Exact wall segment index (0..N-1) so elements can mount on any wall of L-shaped or custom rooms */
+  wallIndex?: number;
   widthCm: number;
   depthCm: number;
   heightCm: number;
@@ -236,6 +238,7 @@ export interface AiRoomAction {
   colorHex?: string;
   priceEur?: number;
   wall?: WallId;
+  wallIndex?: number;
   wallTarget?: WallId | "all";
   offsetXCm?: number;
   centerYCm?: number;

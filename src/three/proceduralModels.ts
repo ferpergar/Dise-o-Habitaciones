@@ -6,7 +6,10 @@ import type {
   RoomConfig,
   WallFrameItem,
 } from "../types/studio";
-import { getWallMountAnchor } from "../utils/roomGeometry";
+import {
+  getWallMountAnchor,
+  resolveWallSegmentIndex,
+} from "../utils/roomGeometry";
 import { createArtworkTexture, createWoolRugTexture } from "./proceduralTextures";
 
 const CM_TO_M = 0.01;
@@ -712,20 +715,27 @@ export function buildArchitectureGroup(
 ): THREE.Group {
   const group = new THREE.Group();
   const wallForData = el.placement === "wall" ? (el.wall ?? "north") : undefined;
+  const resolvedWallIndex =
+    el.placement === "wall" && wallForData
+      ? resolveWallSegmentIndex(room, wallForData, el.wallIndex)
+      : undefined;
   group.userData = {
     entityType: "architecture",
     entityId: el.id,
     ...(wallForData ? { mountedWall: wallForData } : {}),
+    ...(typeof resolvedWallIndex === "number"
+      ? { mountedWallIndex: resolvedWallIndex }
+      : {}),
   };
 
   const rh = room.heightCm * CM_TO_M;
 
-  const w = Math.max(0.1, el.widthCm * CM_TO_M);
+  const w = Math.max(0.05, el.widthCm * CM_TO_M);
   const d = Math.max(0.02, el.depthCm * CM_TO_M);
   const h =
     el.kind === "column" || el.kind === "round-column"
       ? rh
-      : Math.min(rh, Math.max(0.08, el.heightCm * CM_TO_M));
+      : Math.min(rh, Math.max(0.05, el.heightCm * CM_TO_M));
 
   const primaryMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(el.colorHex),
@@ -1087,7 +1097,7 @@ export function buildArchitectureGroup(
 
   if (el.placement === "wall") {
     const wall = el.wall ?? "north";
-    const anchor = getWallMountAnchor(room, wall);
+    const anchor = getWallMountAnchor(room, wall, resolvedWallIndex);
     const offsetM = el.offsetXCm * CM_TO_M;
     const floorAnchored = el.kind === "door" || el.kind === "french-window";
     const yM = floorAnchored ? h / 2 : el.centerYCm * CM_TO_M;

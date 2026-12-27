@@ -316,31 +316,160 @@ export interface WallMountAnchor {
   spanCm: number;
 }
 
+export interface RoomWallOption {
+  index: number;
+  wallId: WallId;
+  code: string;
+  label: string;
+  shortLabel: string;
+  lengthCm: number;
+  isInnerRecess: boolean;
+  isDiagonal: boolean;
+  segment: RoomWallSegment;
+}
+
+const WALL_CARDINAL_NAMES: Record<WallId, { full: string; short: string }> = {
+  north: { full: "Norte", short: "N" },
+  south: { full: "Sur", short: "S" },
+  west: { full: "Oeste", short: "O" },
+  east: { full: "Este", short: "E" },
+};
+
+export function getWallSegmentMountAnchor(
+  seg: RoomWallSegment,
+): WallMountAnchor {
+  const anchorXCm = (seg.a.xCm + seg.b.xCm) * 0.5;
+  const anchorZCm = (seg.a.zCm + seg.b.zCm) * 0.5;
+  const rotY = Math.atan2(seg.inwardX, seg.inwardZ);
+  // Local +X after rotation.y = rotY is (cos(rotY), 0, -sin(rotY)) = (inwardZ, 0, -inwardX)
+  return {
+    anchorXCm,
+    anchorZCm,
+    rightX: seg.inwardZ,
+    rightZ: -seg.inwardX,
+    inwardX: seg.inwardX,
+    inwardZ: seg.inwardZ,
+    rotY,
+    spanCm: seg.lengthCm,
+  };
+}
+
+export function resolveWallSegmentIndex(
+  room: RoomConfig,
+  wall: WallId,
+  wallIndex?: number,
+): number {
+  const segments = getRoomWallSegments(room);
+  if (segments.length === 0) return 0;
+
+  if (typeof wallIndex === "number") {
+    const exact =
+      segments.find((s) => s.index === wallIndex) ?? segments[wallIndex];
+    if (exact) return exact.index;
+  }
+
+  const matching = segments
+    .filter((s) => s.colorWallId === wall)
+    .sort((a, b) => b.lengthCm - a.lengthCm);
+  if (matching.length > 0) {
+    return matching[0].index;
+  }
+  return segments[0].index;
+}
+
+export function getRoomWallOptions(room: RoomConfig): RoomWallOption[] {
+  const segments = getRoomWallSegments(room);
+  const bounds = computePolygonBoundsCm(getRoomFloorPolygonCm(room));
+  const countsByCardinal: Record<WallId, number> = {
+    north: 0,
+    south: 0,
+    west: 0,
+    east: 0,
+  };
+  for (const seg of segments) {
+    countsByCardinal[seg.colorWallId] += 1;
+  }
+
+  const isSimpleRect =
+    segments.length === 4 &&
+    countsByCardinal.north === 1 &&
+    countsByCardinal.south === 1 &&
+    countsByCardinal.west === 1 &&
+    countsByCardinal.east === 1;
+
+  return segments.map((seg, orderIdx) => {
+    const code = `P${orderIdx + 1}`;
+    const isDiagonal = Math.abs(seg.tx) > 0.22 && Math.abs(seg.tz) > 0.22;
+    const midX = (seg.a.xCm + seg.b.xCm) * 0.5;
+    const midZ = (seg.a.zCm + seg.b.zCm) * 0.5;
+    const isInnerRecess =
+      !isDiagonal &&
+      ((seg.colorWallId === "north" && midZ > bounds.minZ + 12) ||
+        (seg.colorWallId === "south" && midZ < bounds.maxZ - 12) ||
+        (seg.colorWallId === "west" && midX > bounds.minX + 12) ||
+        (seg.colorWallId === "east" && midX < bounds.maxX - 12));
+
+    const cardinal = WALL_CARDINAL_NAMES[seg.colorWallId];
+
+    if (isSimpleRect && !isDiagonal) {
+      return {
+        index: seg.index,
+        wallId: seg.colorWallId,
+        code,
+        label: cardinal.full,
+        shortLabel: cardinal.short,
+        lengthCm: seg.lengthCm,
+        isInnerRecess: false,
+        isDiagonal: false,
+        segment: seg,
+      };
+    }
+
+    const dirFull = isDiagonal
+      ? "Chaflán"
+      : isInnerRecess
+        ? `${cardinal.full} int.`
+        : cardinal.full;
+    const dirShort = isDiagonal
+      ? "Chaf."
+      : isInnerRecess
+        ? `${cardinal.short} int.`
+        : cardinal.short;
+
+    return {
+      index: seg.index,
+      wallId: seg.colorWallId,
+      code,
+      label: `${code} · ${dirFull}`,
+      shortLabel: `${code}·${dirShort}`,
+      lengthCm: seg.lengthCm,
+      isInnerRecess,
+      isDiagonal,
+      segment: seg,
+    };
+  });
+}
+
 export function getWallMountAnchor(
   room: RoomConfig,
   wall: WallId,
+  wallIndex?: number,
 ): WallMountAnchor {
   const segments = getRoomWallSegments(room);
+  if (typeof wallIndex === "number") {
+    const exact =
+      segments.find((s) => s.index === wallIndex) ?? segments[wallIndex];
+    if (exact) {
+      return getWallSegmentMountAnchor(exact);
+    }
+  }
+
   const matching = segments
     .filter((s) => s.colorWallId === wall)
     .sort((a, b) => b.lengthCm - a.lengthCm);
 
   if (matching.length > 0) {
-    const seg = matching[0];
-    const anchorXCm = (seg.a.xCm + seg.b.xCm) * 0.5;
-    const anchorZCm = (seg.a.zCm + seg.b.zCm) * 0.5;
-    const rotY = Math.atan2(seg.inwardX, seg.inwardZ);
-    // Local +X after rotation.y = rotY is (cos(rotY), 0, -sin(rotY)) = (inwardZ, 0, -inwardX)
-    return {
-      anchorXCm,
-      anchorZCm,
-      rightX: seg.inwardZ,
-      rightZ: -seg.inwardX,
-      inwardX: seg.inwardX,
-      inwardZ: seg.inwardZ,
-      rotY,
-      spanCm: seg.lengthCm,
-    };
+    return getWallSegmentMountAnchor(matching[0]);
   }
 
   const bounds = computePolygonBoundsCm(getRoomFloorPolygonCm(room));

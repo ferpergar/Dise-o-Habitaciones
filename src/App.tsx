@@ -42,8 +42,10 @@ import {
   computePolygonAreaSqM,
   computePolygonBoundsCm,
   getRoomFloorPolygonCm,
+  getRoomWallOptions,
   getShapeDisplayLabel,
   getWallMountAnchor,
+  resolveWallSegmentIndex,
 } from "./utils/roomGeometry";
 import {
   CURATED_CATALOG,
@@ -173,6 +175,7 @@ export default function App() {
   );
   const [activeTab, setActiveTab] = useState<StudioTab>("walls");
   const [activeWall, setActiveWall] = useState<WallId>("north");
+  const [activeWallIndex, setActiveWallIndex] = useState<number>(0);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>("perspective");
   const [selectedEntity, setSelectedEntity] =
     useState<SelectableEntity | null>(null);
@@ -392,7 +395,22 @@ export default function App() {
 
   const handleChangeActiveWall = (wall: WallId) => {
     setActiveWall(wall);
+    setActiveWallIndex(resolveWallSegmentIndex(activeRoom.room, wall));
     setCameraPreset(WALL_TO_CAMERA[wall]);
+  };
+
+  const handleChangeActiveWallIndex = (wallIndex: number) => {
+    const wallOptions = getRoomWallOptions(activeRoom.room);
+    const opt =
+      wallOptions.find((w) => w.index === wallIndex) ?? wallOptions[0];
+    if (!opt) return;
+    setActiveWallIndex(opt.index);
+    setActiveWall(opt.wallId);
+    if (wallOptions.length <= 4 && !opt.isInnerRecess && !opt.isDiagonal) {
+      setCameraPreset(WALL_TO_CAMERA[opt.wallId]);
+    } else {
+      setCameraPreset("perspective");
+    }
   };
 
   const handleSelectEntityFromViewport = useCallback(
@@ -403,6 +421,7 @@ export default function App() {
         const found = activeRoom.frames.find((f) => f.id === entity.id);
         if (found) {
           setActiveWall(found.wall);
+          setActiveWallIndex(resolveWallSegmentIndex(activeRoom.room, found.wall));
           setActiveTab("walls");
           setDockCollapsed(false);
         }
@@ -412,8 +431,12 @@ export default function App() {
         setDockCollapsed(false);
       } else if (entity?.type === "architecture") {
         const found = activeRoom.architecture.find((a) => a.id === entity.id);
-        if (found?.wall) {
-          setActiveWall(found.wall);
+        if (found?.placement === "wall") {
+          const wallId = found.wall ?? "north";
+          setActiveWall(wallId);
+          setActiveWallIndex(
+            resolveWallSegmentIndex(activeRoom.room, wallId, found.wallIndex),
+          );
         }
         setRoomPanelMode("architecture");
         setDockCollapsed(false);
@@ -421,17 +444,33 @@ export default function App() {
         setRoomPanelMode((prev) => (prev === "architecture" ? "none" : prev));
       }
     },
-    [activeRoom.frames, activeRoom.architecture],
+    [activeRoom.frames, activeRoom.architecture, activeRoom.room],
   );
 
   const handleAddArchitecture = (template: ArchitecturalTemplate) => {
+    const wallOptions = getRoomWallOptions(activeRoom.room);
+    const targetWallOpt =
+      wallOptions.find((w) => w.index === activeWallIndex) ?? wallOptions[0];
+    const fittedWidthCm =
+      template.placement === "wall" && targetWallOpt
+        ? Math.min(
+            template.widthCm,
+            Math.max(15, roundCmValue(targetWallOpt.lengthCm - 12)),
+          )
+        : template.widthCm;
+
     const newEl: ArchitecturalElement = {
       id: makeId("arch"),
       name: template.name,
       kind: template.kind,
       placement: template.placement,
-      wall: template.placement === "wall" ? activeWall : undefined,
-      widthCm: template.widthCm,
+      wall:
+        template.placement === "wall"
+          ? (targetWallOpt?.wallId ?? activeWall)
+          : undefined,
+      wallIndex:
+        template.placement === "wall" ? targetWallOpt?.index : undefined,
+      widthCm: fittedWidthCm,
       depthCm: template.depthCm,
       heightCm:
         template.kind === "column" || template.kind === "round-column"
@@ -451,8 +490,14 @@ export default function App() {
     }));
     setSelectedEntity({ type: "architecture", id: newEl.id });
     setRoomPanelMode("architecture");
-    if (template.placement === "wall") {
-      setCameraPreset(WALL_TO_CAMERA[activeWall]);
+    if (
+      template.placement === "wall" &&
+      targetWallOpt &&
+      wallOptions.length <= 4 &&
+      !targetWallOpt.isInnerRecess &&
+      !targetWallOpt.isDiagonal
+    ) {
+      setCameraPreset(WALL_TO_CAMERA[targetWallOpt.wallId]);
     } else {
       setCameraPreset("perspective");
     }
@@ -1603,6 +1648,21 @@ export default function App() {
             onMoveArchitecture={handleUpdateArchitecture}
             cameraPreset={cameraPreset}
             activeWall={activeWall}
+            highlightedWallIndex={
+              roomPanelMode === "architecture"
+                ? selectedArchitecture?.placement === "wall"
+                  ? resolveWallSegmentIndex(
+                      activeRoom.room,
+                      selectedArchitecture.wall ?? "north",
+                      selectedArchitecture.wallIndex,
+                    )
+                  : resolveWallSegmentIndex(
+                      activeRoom.room,
+                      activeWall,
+                      activeWallIndex,
+                    )
+                : null
+            }
             arMode={activeTab === "ar" && arCameraStreaming}
           />
         </div>
@@ -1779,8 +1839,12 @@ export default function App() {
             {roomPanelMode === "architecture" && (
               <ArchitecturePanel
                 room={activeRoom.room}
-                activeWall={activeWall}
-                onChangeActiveWall={handleChangeActiveWall}
+                activeWallIndex={resolveWallSegmentIndex(
+                  activeRoom.room,
+                  activeWall,
+                  activeWallIndex,
+                )}
+                onChangeActiveWallIndex={handleChangeActiveWallIndex}
                 elements={activeRoom.architecture}
                 selectedElement={selectedArchitecture}
                 onSelectElement={(id) =>

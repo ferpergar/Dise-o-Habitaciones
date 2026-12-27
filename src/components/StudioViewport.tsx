@@ -47,6 +47,7 @@ interface StudioViewportProps {
   ) => void;
   cameraPreset: CameraPreset;
   activeWall: WallId;
+  highlightedWallIndex?: number | null;
   arMode: boolean;
 }
 
@@ -58,6 +59,7 @@ type WallCutawayEntry = {
   outwardX: number;
   outwardZ: number;
   wallId: WallId;
+  wallIndex: number;
 };
 
 function isObjectTreeVisible(obj: THREE.Object3D): boolean {
@@ -121,6 +123,7 @@ export function StudioViewport({
   onMoveArchitecture,
   cameraPreset,
   activeWall,
+  highlightedWallIndex = null,
   arMode,
 }: StudioViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -282,6 +285,7 @@ export function StudioViewport({
     };
 
     const visibleWalls = new Set<WallId>();
+    const visibleWallIndices = new Set<number>();
 
     const updateWallVisibility = () => {
       const { entries, roomHeightM, centerX, centerZ, maxSpanM } =
@@ -321,6 +325,7 @@ export function StudioViewport({
       const camDirZ = toCamLen > 1e-4 ? toCamZ / toCamLen : 1;
 
       visibleWalls.clear();
+      visibleWallIndices.clear();
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         const dot =
@@ -336,13 +341,21 @@ export function StudioViewport({
         entry.cutawayGroup.visible = hideWall;
         if (!hideWall) {
           visibleWalls.add(entry.wallId);
+          visibleWallIndices.add(entry.wallIndex);
         }
       }
 
       for (let i = 0; i < entitiesGroup.children.length; i++) {
         const child = entitiesGroup.children[i];
+        const mountedWallIndex = child.userData?.mountedWallIndex as
+          | number
+          | undefined;
         const mountedWall = child.userData?.mountedWall as WallId | undefined;
-        child.visible = mountedWall ? visibleWalls.has(mountedWall) : true;
+        if (typeof mountedWallIndex === "number") {
+          child.visible = visibleWallIndices.has(mountedWallIndex);
+        } else {
+          child.visible = mountedWall ? visibleWalls.has(mountedWall) : true;
+        }
       }
     };
 
@@ -651,7 +664,11 @@ export function StudioViewport({
               };
             } else {
               const wall = archData.wall ?? "north";
-              const anchor = getWallMountAnchor(currentRoom, wall);
+              const anchor = getWallMountAnchor(
+                currentRoom,
+                wall,
+                archData.wallIndex,
+              );
               const anchorXM = anchor.anchorXCm * CM_TO_M;
               const anchorZM = anchor.anchorZCm * CM_TO_M;
               wallNormalVec.set(anchor.inwardX, 0, anchor.inwardZ);
@@ -1250,6 +1267,48 @@ export function StudioViewport({
         cutawayGroup.add(bbStub);
       }
 
+      // Visual 3D indicator on the active target wall when choosing where to place architecture
+      if (
+        typeof highlightedWallIndex === "number" &&
+        highlightedWallIndex === seg.index
+      ) {
+        const railMat = new THREE.MeshBasicMaterial({
+          color: 0xb45309,
+          transparent: true,
+          opacity: 0.85,
+        });
+        const segLenM = Math.max(0.05, seg.lengthCm * CM_TO_M);
+        const railGeo = new THREE.BoxGeometry(segLenM, 0.028, 0.014);
+        const rotY = Math.atan2(seg.inwardX, seg.inwardZ);
+
+        const fullRail = new THREE.Mesh(railGeo, railMat);
+        fullRail.position.set(
+          mx + seg.inwardX * 0.012,
+          0.016,
+          mz + seg.inwardZ * 0.012,
+        );
+        fullRail.rotation.y = rotY;
+        fullGroup.add(fullRail);
+
+        const topRail = new THREE.Mesh(railGeo.clone(), railMat);
+        topRail.position.set(
+          mx + seg.inwardX * 0.012,
+          rh - 0.02,
+          mz + seg.inwardZ * 0.012,
+        );
+        topRail.rotation.y = rotY;
+        fullGroup.add(topRail);
+
+        const stubRail = new THREE.Mesh(railGeo.clone(), railMat);
+        stubRail.position.set(
+          mx + seg.inwardX * 0.012,
+          cutH + 0.018,
+          mz + seg.inwardZ * 0.012,
+        );
+        stubRail.rotation.y = rotY;
+        cutawayGroup.add(stubRail);
+      }
+
       roomGroup.add(fullGroup, cutawayGroup);
       nextCutawayEntries.push({
         fullGroup,
@@ -1259,6 +1318,7 @@ export function StudioViewport({
         outwardX: seg.outwardX,
         outwardZ: seg.outwardZ,
         wallId: seg.colorWallId,
+        wallIndex: seg.index,
       });
     }
 
@@ -1272,7 +1332,7 @@ export function StudioViewport({
     };
 
     requestRender();
-  }, [room, activeWall, arMode]);
+  }, [room, activeWall, highlightedWallIndex, arMode]);
 
   // Rebuild furniture, wall frames & architectural elements whenever scene items or selection change
   useEffect(() => {
