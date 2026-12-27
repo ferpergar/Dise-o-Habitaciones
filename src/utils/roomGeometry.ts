@@ -69,6 +69,10 @@ export function ensureClockwiseXZ(points: FloorPointCm[]): FloorPointCm[] {
   return points;
 }
 
+function roundCm(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
 export function computePolygonBoundsCm(
   points: FloorPointCm[],
 ): PolygonBoundsCm {
@@ -97,8 +101,8 @@ export function computePolygonBoundsCm(
     maxX,
     minZ,
     maxZ,
-    widthCm: Math.max(80, Math.round(maxX - minX)),
-    depthCm: Math.max(80, Math.round(maxZ - minZ)),
+    widthCm: Math.max(80, roundCm(maxX - minX)),
+    depthCm: Math.max(80, roundCm(maxZ - minZ)),
   };
 }
 
@@ -115,8 +119,8 @@ export function buildPresetPolygonCm(
   cutoutWidthCm?: number,
   cutoutDepthCm?: number,
 ): FloorPointCm[] {
-  const w = Math.max(120, Math.min(1200, Math.round(widthCm)));
-  const d = Math.max(120, Math.min(1200, Math.round(depthCm)));
+  const w = Math.max(120, Math.min(1200, roundCm(widthCm)));
+  const d = Math.max(120, Math.min(1200, roundCm(depthCm)));
   const hw = w / 2;
   const hd = d / 2;
 
@@ -124,11 +128,11 @@ export function buildPresetPolygonCm(
   const maxCd = Math.max(40, d - 90);
   const cw = Math.max(
     40,
-    Math.min(maxCw, Math.round(cutoutWidthCm ?? w * 0.36)),
+    Math.min(maxCw, roundCm(cutoutWidthCm ?? w * 0.36)),
   );
   const cd = Math.max(
     40,
-    Math.min(maxCd, Math.round(cutoutDepthCm ?? d * 0.36)),
+    Math.min(maxCd, roundCm(cutoutDepthCm ?? d * 0.36)),
   );
 
   switch (shapeType) {
@@ -226,8 +230,8 @@ export function getRoomFloorPolygonCm(room: RoomConfig): FloorPointCm[] {
           Number.isFinite(p.zCm),
       )
       .map((p) => ({
-        xCm: Math.round(p.xCm),
-        zCm: Math.round(p.zCm),
+        xCm: roundCm(p.xCm),
+        zCm: roundCm(p.zCm),
       }));
     if (valid.length >= 3 && Math.abs(signedAreaXZ(valid)) > 500) {
       return ensureClockwiseXZ(valid);
@@ -283,7 +287,7 @@ export function getRoomWallSegments(room: RoomConfig): RoomWallSegment[] {
       index: i,
       a,
       b,
-      lengthCm: Math.round(lengthCm),
+      lengthCm: roundCm(lengthCm),
       tx,
       tz,
       inwardX,
@@ -491,9 +495,9 @@ function distributeAxisClosure(
     else e.vz = v;
   };
 
-  const sumAxis = () => edges.reduce((acc, e) => acc + getVal(e), 0);
-  let residual = Math.round(sumAxis());
-  if (residual === 0) return;
+  const sumAxis = () => roundCm(edges.reduce((acc, e) => acc + getVal(e), 0));
+  let residual = sumAxis();
+  if (Math.abs(residual) < 0.05) return;
 
   const minLen = 35;
   const lockedVal =
@@ -501,12 +505,12 @@ function distributeAxisClosure(
 
   // Helper to absorb -residual across a pool of edge indices while keeping sign & min length
   const absorbAcross = (indices: number[]) => {
-    if (residual === 0 || indices.length === 0) return;
+    if (Math.abs(residual) < 0.05 || indices.length === 0) return;
     const weights = indices.map((idx) => Math.max(1, Math.abs(getVal(edges[idx]))));
     const totalWeight = weights.reduce((a, b) => a + b, 0);
     if (totalWeight <= 0) return;
 
-    let remaining = -residual;
+    let remaining = roundCm(-residual);
     for (let k = 0; k < indices.length; k++) {
       const idx = indices[k];
       const cur = getVal(edges[idx]);
@@ -514,20 +518,19 @@ function distributeAxisClosure(
       const desiredDelta =
         k === indices.length - 1
           ? remaining
-          : Math.round((-residual * weights[k]) / totalWeight);
+          : roundCm((-residual * weights[k]) / totalWeight);
 
       // Clamp so edge does not flip sign or collapse below minLen
       const minAllowed = sign > 0 ? minLen : -1150;
       const maxAllowed = sign > 0 ? 1150 : -minLen;
-      const clampedNext = Math.max(
-        minAllowed,
-        Math.min(maxAllowed, cur + desiredDelta),
+      const clampedNext = roundCm(
+        Math.max(minAllowed, Math.min(maxAllowed, cur + desiredDelta)),
       );
-      const actualDelta = clampedNext - cur;
+      const actualDelta = roundCm(clampedNext - cur);
       setVal(edges[idx], clampedNext);
-      remaining -= actualDelta;
+      remaining = roundCm(remaining - actualDelta);
     }
-    residual = Math.round(sumAxis());
+    residual = sumAxis();
   };
 
   const allUnlocked = edges
@@ -546,7 +549,7 @@ function distributeAxisClosure(
       (idx) => (getVal(edges[idx]) > 0 ? 1 : -1) === lockedSign,
     );
     absorbAcross(opposite);
-    if (residual !== 0) absorbAcross(sameSide);
+    if (Math.abs(residual) >= 0.05) absorbAcross(sameSide);
   } else {
     // General rectification: balance across all edges moving on this axis
     const canShrink = allUnlocked.filter(
@@ -555,23 +558,22 @@ function distributeAxisClosure(
     const canGrow = allUnlocked.filter(
       (idx) => Math.sign(getVal(edges[idx])) !== Math.sign(residual),
     );
-    // Split error evenly between shrinking longer side and growing shorter side
     if (canShrink.length > 0 && canGrow.length > 0) {
       absorbAcross(allUnlocked);
     } else {
       absorbAcross(canGrow);
-      if (residual !== 0) absorbAcross(canShrink);
+      if (Math.abs(residual) >= 0.05) absorbAcross(canShrink);
     }
   }
 
-  // Final safety pass so closure error is strictly 0 cm
-  if (residual !== 0) {
+  // Final safety pass so closure error is strictly 0.0 cm
+  if (Math.abs(residual) >= 0.05) {
     const fallbackIdx =
       allUnlocked.sort(
         (a, b) => Math.abs(getVal(edges[b])) - Math.abs(getVal(edges[a])),
       )[0] ?? 0;
     if (edges[fallbackIdx]) {
-      setVal(edges[fallbackIdx], getVal(edges[fallbackIdx]) - residual);
+      setVal(edges[fallbackIdx], roundCm(getVal(edges[fallbackIdx]) - residual));
     }
   }
 }
@@ -615,14 +617,14 @@ function classifyEdgesForRectification(
 
   return raw.map(({ dx, dz, len }, i) => {
     const kind = finalKinds[i];
-    const safeLen = Math.max(40, Math.round(len));
+    const safeLen = Math.max(40, roundCm(len));
     if (kind === "H") {
       return { kind: "H", vx: (dx >= 0 ? 1 : -1) * safeLen, vz: 0 };
     }
     if (kind === "V") {
       return { kind: "V", vx: 0, vz: (dz >= 0 ? 1 : -1) * safeLen };
     }
-    return { kind: "D", vx: Math.round(dx), vz: Math.round(dz) };
+    return { kind: "D", vx: roundCm(dx), vz: roundCm(dz) };
   });
 }
 
@@ -634,9 +636,9 @@ function buildCenteredPolygonFromEdges(
   let cx = 0;
   let cz = 0;
   for (let i = 0; i < edges.length; i++) {
-    built.push({ xCm: Math.round(cx), zCm: Math.round(cz) });
-    cx += edges[i].vx;
-    cz += edges[i].vz;
+    built.push({ xCm: roundCm(cx), zCm: roundCm(cz) });
+    cx = roundCm(cx + edges[i].vx);
+    cz = roundCm(cz + edges[i].vz);
   }
 
   const b = computePolygonBoundsCm(built);
@@ -647,8 +649,8 @@ function buildCenteredPolygonFromEdges(
 
   return ensureClockwiseXZ(
     built.map((p) => ({
-      xCm: Math.max(-580, Math.min(580, Math.round(p.xCm - midX + targetX))),
-      zCm: Math.max(-580, Math.min(580, Math.round(p.zCm - midZ + targetZ))),
+      xCm: Math.max(-580, Math.min(580, roundCm(p.xCm - midX + targetX))),
+      zCm: Math.max(-580, Math.min(580, roundCm(p.zCm - midZ + targetZ))),
     })),
   );
 }
@@ -690,7 +692,7 @@ export function updatePolygonWallLengthRectified(
     return clockwise;
   }
 
-  const clampedLen = Math.max(40, Math.min(1150, Math.round(targetLenCm)));
+  const clampedLen = Math.max(40, Math.min(1150, roundCm(targetLenCm)));
   const edges = classifyEdgesForRectification(clockwise, false);
   const targetEdge = edges[wallIndex];
   if (!targetEdge) return clockwise;
@@ -703,8 +705,8 @@ export function updatePolygonWallLengthRectified(
     targetEdge.vz = (targetEdge.vz >= 0 ? 1 : -1) * clampedLen;
   } else {
     const curLen = Math.max(1, Math.hypot(targetEdge.vx, targetEdge.vz));
-    targetEdge.vx = Math.round((targetEdge.vx / curLen) * clampedLen);
-    targetEdge.vz = Math.round((targetEdge.vz / curLen) * clampedLen);
+    targetEdge.vx = roundCm((targetEdge.vx / curLen) * clampedLen);
+    targetEdge.vz = roundCm((targetEdge.vz / curLen) * clampedLen);
   }
 
   distributeAxisClosure(edges, "x", wallIndex);

@@ -26,6 +26,11 @@ import { ArCameraOverlay } from "./components/ArCameraOverlay";
 import { ArchitecturePanel } from "./components/ArchitecturePanel";
 import { BudgetModal } from "./components/BudgetModal";
 import { CatalogSearchPanel } from "./components/CatalogSearchPanel";
+import {
+  DecimalCmInput,
+  formatCmValue,
+  roundCmValue,
+} from "./components/DecimalCmInput";
 import { RoomDimensionsPanel } from "./components/RoomDimensionsPanel";
 import {
   StudioViewport,
@@ -1094,17 +1099,23 @@ export default function App() {
             placement === "wall" ? (action.wall ?? "north") : undefined;
 
           const widthCm = Math.max(
-            14,
-            Math.min(340, Math.round(action.widthCm ?? tpl.widthCm)),
+            5,
+            Math.min(350, roundCmValue(action.widthCm ?? tpl.widthCm)),
           );
           const depthCm = Math.max(
             4,
-            Math.min(120, Math.round(action.depthCm ?? tpl.depthCm)),
+            Math.min(250, roundCmValue(action.depthCm ?? tpl.depthCm)),
           );
           const heightCm =
             kind === "column" || kind === "round-column"
               ? nextRoom.heightCm
-              : Math.max(12, Math.min(280, Math.round(action.heightCm ?? tpl.heightCm)));
+              : Math.max(
+                  5,
+                  Math.min(
+                    nextRoom.heightCm,
+                    roundCmValue(action.heightCm ?? tpl.heightCm),
+                  ),
+                );
 
           let offsetXCm = 0;
           let centerYCm = tpl.defaultCenterYCm;
@@ -1652,7 +1663,8 @@ export default function App() {
                         : "";
                     return (
                       <option key={r.id} value={r.id}>
-                        {r.name} ({r.room.widthCm}×{r.room.depthCm} cm{shapeTag})
+                        {r.name} ({formatCmValue(r.room.widthCm)}×
+                        {formatCmValue(r.room.depthCm)} cm{shapeTag})
                       </option>
                     );
                   })}
@@ -1925,8 +1937,9 @@ export default function App() {
                           ·
                         </span>
                         <span className="text-[#5d574e] tabular-nums whitespace-nowrap">
-                          {selectedFurniture.widthCm}×{selectedFurniture.depthCm}
-                          ×{selectedFurniture.heightCm} cm
+                          {formatCmValue(selectedFurniture.widthCm)}×
+                          {formatCmValue(selectedFurniture.depthCm)}×
+                          {formatCmValue(selectedFurniture.heightCm)} cm
                         </span>
                       </div>
                       <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full pb-0.5 sm:pb-0">
@@ -2003,19 +2016,73 @@ export default function App() {
                       </div>
                     </div>
 
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#5d574e]">
+                      <label className="inline-flex items-center gap-1">
+                        Ancho
+                        <DecimalCmInput
+                          min={5}
+                          max={400}
+                          step={0.5}
+                          ariaLabel="Ancho del mueble en cm"
+                          value={selectedFurniture.widthCm}
+                          onCommit={(nextW) =>
+                            handleUpdateFurniture(selectedFurniture.id, {
+                              widthCm: nextW,
+                            })
+                          }
+                          className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
+                        />
+                        <span className="text-[10px] text-[#756e62]">cm</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1">
+                        Fondo
+                        <DecimalCmInput
+                          min={5}
+                          max={350}
+                          step={0.5}
+                          ariaLabel="Fondo del mueble en cm"
+                          value={selectedFurniture.depthCm}
+                          onCommit={(nextD) =>
+                            handleUpdateFurniture(selectedFurniture.id, {
+                              depthCm: nextD,
+                            })
+                          }
+                          className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
+                        />
+                        <span className="text-[10px] text-[#756e62]">cm</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1">
+                        Alto
+                        <DecimalCmInput
+                          min={1}
+                          max={activeRoom.room.heightCm}
+                          step={0.5}
+                          ariaLabel="Alto del mueble en cm"
+                          value={selectedFurniture.heightCm}
+                          onCommit={(nextH) =>
+                            handleUpdateFurniture(selectedFurniture.id, {
+                              heightCm: nextH,
+                            })
+                          }
+                          className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
+                        />
+                        <span className="text-[10px] text-[#756e62]">cm</span>
+                      </label>
+                    </div>
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-4">
                       <label className="text-[11px] text-[#5d574e]">
                         <div className="flex justify-between mb-0.5">
                           <span>Horizontal (X)</span>
                           <span className="font-mono tabular-nums text-[#1c1b18]">
-                            {selectedFurniture.xCm} cm
+                            {formatCmValue(selectedFurniture.xCm)} cm
                           </span>
                         </div>
                         <input
                           type="range"
                           min={-Math.round(activeRoom.room.widthCm / 2 - 30)}
                           max={Math.round(activeRoom.room.widthCm / 2 - 30)}
-                          step={5}
+                          step={0.5}
                           value={selectedFurniture.xCm}
                           onChange={(e) =>
                             handleUpdateFurniture(selectedFurniture.id, {
@@ -2029,14 +2096,14 @@ export default function App() {
                         <div className="flex justify-between mb-0.5">
                           <span>Profundidad (Z)</span>
                           <span className="font-mono tabular-nums text-[#1c1b18]">
-                            {selectedFurniture.zCm} cm
+                            {formatCmValue(selectedFurniture.zCm)} cm
                           </span>
                         </div>
                         <input
                           type="range"
                           min={-Math.round(activeRoom.room.depthCm / 2 - 30)}
                           max={Math.round(activeRoom.room.depthCm / 2 - 30)}
-                          step={5}
+                          step={0.5}
                           value={selectedFurniture.zCm}
                           onChange={(e) =>
                             handleUpdateFurniture(selectedFurniture.id, {

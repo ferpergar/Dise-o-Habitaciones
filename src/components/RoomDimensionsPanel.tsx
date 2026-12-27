@@ -1,5 +1,11 @@
 import { useMemo, useRef, useState } from "react";
 import { Check, Copy, Crosshair, Grid2x2, Trash2 } from "lucide-react";
+import {
+  DecimalCmInput,
+  formatCmValue,
+  parseDecimalCm,
+  roundCmValue,
+} from "./DecimalCmInput";
 import type {
   BaseboardStyle,
   FloorPointCm,
@@ -172,7 +178,7 @@ export function RoomDimensionsPanel({
   };
 
   const handleScaleDimension = (axis: "width" | "depth", rawValue: number) => {
-    const nextVal = Math.max(120, Math.min(1200, Math.round(rawValue) || 350));
+    const nextVal = Math.max(120, Math.min(1200, roundCmValue(rawValue) || 350));
     if (shapeType === "custom" && polygon.length >= 3) {
       const currentSpan = axis === "width" ? bounds.widthCm : bounds.depthCm;
       if (currentSpan < 10) return;
@@ -182,11 +188,11 @@ export function RoomDimensionsPanel({
       const scaled = polygon.map((p) => ({
         xCm:
           axis === "width"
-            ? Math.round((p.xCm - centerX) * ratio + centerX)
+            ? roundCmValue((p.xCm - centerX) * ratio + centerX)
             : p.xCm,
         zCm:
           axis === "depth"
-            ? Math.round((p.zCm - centerZ) * ratio + centerZ)
+            ? roundCmValue((p.zCm - centerZ) * ratio + centerZ)
             : p.zCm,
       }));
       commitCustomPolygon(scaled);
@@ -194,7 +200,7 @@ export function RoomDimensionsPanel({
     }
 
     if (axis === "width") {
-      const maxCw = Math.max(40, nextVal - 90);
+      const maxCw = Math.max(40, roundCmValue(nextVal - 90));
       onUpdateRoom({
         widthCm: nextVal,
         cutoutWidthCm: room.cutoutWidthCm
@@ -202,7 +208,7 @@ export function RoomDimensionsPanel({
           : undefined,
       });
     } else {
-      const maxCd = Math.max(40, nextVal - 90);
+      const maxCd = Math.max(40, roundCmValue(nextVal - 90));
       onUpdateRoom({
         depthCm: nextVal,
         cutoutDepthCm: room.cutoutDepthCm
@@ -213,15 +219,14 @@ export function RoomDimensionsPanel({
   };
 
   /**
-   * Update the exact length (in cm) of an individual perimeter wall.
-   * Preserves crisp 90° geometry for rectangles and L-shaped rooms, and adjusts
-   * the endpoint along the wall vector for chamfers, alcoves, and custom polygons.
+   * Update the exact length (in cm, with 0.1 cm decimal precision) of an individual perimeter wall.
+   * Preserves crisp 90° geometry for rectangles and L-shaped rooms, and rectifies custom polygons.
    */
   const handleSetWallLength = (segIdx: number, rawCm: number) => {
     const seg = segments[segIdx];
     if (!seg || !Number.isFinite(rawCm)) return;
 
-    const targetLen = Math.max(40, Math.min(1200, Math.round(rawCm)));
+    const targetLen = Math.max(40, Math.min(1200, roundCmValue(rawCm)));
     if (targetLen === seg.lengthCm) return;
 
     // 1. Rectangle: editing North/South updates width, East/West updates depth
@@ -242,18 +247,18 @@ export function RoomDimensionsPanel({
       const curD = room.depthCm;
       const curCw = Math.max(
         40,
-        Math.min(curW - 90, Math.round(room.cutoutWidthCm ?? curW * 0.36)),
+        Math.min(curW - 90, roundCmValue(room.cutoutWidthCm ?? curW * 0.36)),
       );
       const curCd = Math.max(
         40,
-        Math.min(curD - 90, Math.round(room.cutoutDepthCm ?? curD * 0.36)),
+        Math.min(curD - 90, roundCmValue(room.cutoutDepthCm ?? curD * 0.36)),
       );
 
       if (role === "totalW") {
         const nextW = Math.max(130, Math.min(1200, targetLen));
         onUpdateRoom({
           widthCm: nextW,
-          cutoutWidthCm: Math.max(40, Math.min(curCw, nextW - 90)),
+          cutoutWidthCm: Math.max(40, Math.min(curCw, roundCmValue(nextW - 90))),
         });
         return;
       }
@@ -261,37 +266,37 @@ export function RoomDimensionsPanel({
         const nextD = Math.max(130, Math.min(1200, targetLen));
         onUpdateRoom({
           depthCm: nextD,
-          cutoutDepthCm: Math.max(40, Math.min(curCd, nextD - 90)),
+          cutoutDepthCm: Math.max(40, Math.min(curCd, roundCmValue(nextD - 90))),
         });
         return;
       }
       if (role === "cutW") {
         const nextCw = Math.max(40, Math.min(1100, targetLen));
-        const nextW = Math.max(curW, nextCw + 90);
+        const nextW = Math.min(1200, Math.max(curW, roundCmValue(nextCw + 90)));
         onUpdateRoom({
-          widthCm: Math.min(1200, nextW),
-          cutoutWidthCm: Math.min(nextCw, Math.min(1200, nextW) - 90),
+          widthCm: nextW,
+          cutoutWidthCm: Math.min(nextCw, roundCmValue(nextW - 90)),
         });
         return;
       }
       if (role === "cutD") {
         const nextCd = Math.max(40, Math.min(1100, targetLen));
-        const nextD = Math.max(curD, nextCd + 90);
+        const nextD = Math.min(1200, Math.max(curD, roundCmValue(nextCd + 90)));
         onUpdateRoom({
-          depthCm: Math.min(1200, nextD),
-          cutoutDepthCm: Math.min(nextCd, Math.min(1200, nextD) - 90),
+          depthCm: nextD,
+          cutoutDepthCm: Math.min(nextCd, roundCmValue(nextD - 90)),
         });
         return;
       }
       if (role === "shortW") {
         const nextShortW = Math.max(90, Math.min(1150, targetLen));
         if (nextShortW <= curW - 40) {
-          onUpdateRoom({ cutoutWidthCm: curW - nextShortW });
+          onUpdateRoom({ cutoutWidthCm: roundCmValue(curW - nextShortW) });
         } else {
-          const nextW = Math.min(1200, nextShortW + curCw);
+          const nextW = Math.min(1200, roundCmValue(nextShortW + curCw));
           onUpdateRoom({
             widthCm: nextW,
-            cutoutWidthCm: Math.max(40, nextW - nextShortW),
+            cutoutWidthCm: Math.max(40, roundCmValue(nextW - nextShortW)),
           });
         }
         return;
@@ -299,12 +304,12 @@ export function RoomDimensionsPanel({
       if (role === "shortD") {
         const nextShortD = Math.max(90, Math.min(1150, targetLen));
         if (nextShortD <= curD - 40) {
-          onUpdateRoom({ cutoutDepthCm: curD - nextShortD });
+          onUpdateRoom({ cutoutDepthCm: roundCmValue(curD - nextShortD) });
         } else {
-          const nextD = Math.min(1200, nextShortD + curCd);
+          const nextD = Math.min(1200, roundCmValue(nextShortD + curCd));
           onUpdateRoom({
             depthCm: nextD,
-            cutoutDepthCm: Math.max(40, nextD - nextShortD),
+            cutoutDepthCm: Math.max(40, roundCmValue(nextD - nextShortD)),
           });
         }
         return;
@@ -328,17 +333,17 @@ export function RoomDimensionsPanel({
       const straightened = rectifyRoomPolygonCm(polygon, true);
       commitCustomPolygon(straightened);
     } else {
-      // Presets are already orthogonal; ensure clean rounded whole-cm dimensions
+      // Presets are already orthogonal; preserve 0.1 cm precision
       onUpdateRoom({
-        widthCm: Math.round(room.widthCm),
-        depthCm: Math.round(room.depthCm),
+        widthCm: roundCmValue(room.widthCm),
+        depthCm: roundCmValue(room.depthCm),
         cutoutWidthCm:
           room.cutoutWidthCm !== undefined
-            ? Math.round(room.cutoutWidthCm)
+            ? roundCmValue(room.cutoutWidthCm)
             : undefined,
         cutoutDepthCm:
           room.cutoutDepthCm !== undefined
-            ? Math.round(room.cutoutDepthCm)
+            ? roundCmValue(room.cutoutDepthCm)
             : undefined,
       });
     }
@@ -353,9 +358,9 @@ export function RoomDimensionsPanel({
 
   const commitWallDraft = (segIdx: number) => {
     if (!wallDraft || wallDraft.index !== segIdx) return;
-    const parsed = Number(wallDraft.value);
+    const parsed = parseDecimalCm(wallDraft.value);
     setWallDraft(null);
-    if (Number.isFinite(parsed) && parsed >= 40) {
+    if (parsed !== null && parsed >= 40) {
       handleSetWallLength(segIdx, parsed);
     }
   };
@@ -365,8 +370,8 @@ export function RoomDimensionsPanel({
     const a = base[edgeIndex];
     const b = base[(edgeIndex + 1) % base.length];
     const mid: FloorPointCm = {
-      xCm: Math.round((a.xCm + b.xCm) * 0.5),
-      zCm: Math.round((a.zCm + b.zCm) * 0.5),
+      xCm: roundCmValue((a.xCm + b.xCm) * 0.5),
+      zCm: roundCmValue((a.zCm + b.zCm) * 0.5),
     };
     const next = [
       ...base.slice(0, edgeIndex + 1),
@@ -495,49 +500,38 @@ export function RoomDimensionsPanel({
               />
               <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
                 Ancho total
-                <input
-                  type="number"
+                <DecimalCmInput
                   min={120}
                   max={1200}
                   step={1}
+                  ariaLabel="Ancho total en cm"
                   value={room.widthCm}
-                  onChange={(e) =>
-                    handleScaleDimension("width", Number(e.target.value))
-                  }
-                  className="w-16 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  onCommit={(v) => handleScaleDimension("width", v)}
+                  className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-2 py-1 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                 />
               </label>
               <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
                 Fondo total
-                <input
-                  type="number"
+                <DecimalCmInput
                   min={120}
                   max={1200}
                   step={1}
+                  ariaLabel="Fondo total en cm"
                   value={room.depthCm}
-                  onChange={(e) =>
-                    handleScaleDimension("depth", Number(e.target.value))
-                  }
-                  className="w-16 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  onCommit={(v) => handleScaleDimension("depth", v)}
+                  className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-2 py-1 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                 />
               </label>
               <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5d574e]">
                 Alto
-                <input
-                  type="number"
+                <DecimalCmInput
                   min={190}
                   max={450}
                   step={1}
+                  ariaLabel="Alto en cm"
                   value={room.heightCm}
-                  onChange={(e) =>
-                    onUpdateRoom({
-                      heightCm: Math.max(
-                        190,
-                        Math.min(450, Math.round(Number(e.target.value)) || 260),
-                      ),
-                    })
-                  }
-                  className="w-15 bg-white border border-[#cfc8ba] px-2 py-1 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  onCommit={(v) => onUpdateRoom({ heightCm: v })}
+                  className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-2 py-1 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                 />
               </label>
             </div>
@@ -642,11 +636,14 @@ export function RoomDimensionsPanel({
                 const isEditing = wallDraft?.index === idx;
                 const displayVal = isEditing
                   ? wallDraft.value
-                  : String(seg.lengthCm);
+                  : formatCmValue(seg.lengthCm);
+                const parsedDraft = isEditing
+                  ? parseDecimalCm(wallDraft.value)
+                  : null;
                 const isDirty =
-                  isEditing &&
-                  Number(wallDraft.value) !== seg.lengthCm &&
-                  Number(wallDraft.value) >= 40;
+                  parsedDraft !== null &&
+                  roundCmValue(parsedDraft) !== seg.lengthCm &&
+                  parsedDraft >= 40;
 
                 return (
                   <div
@@ -674,22 +671,23 @@ export function RoomDimensionsPanel({
                         ref={(el) => {
                           wallInputRefs.current[idx] = el;
                         }}
-                        type="number"
-                        min={40}
-                        max={1200}
-                        step={1}
+                        type="text"
+                        inputMode="decimal"
                         aria-label={`Longitud ${getWallDescriptiveLabel(seg, idx)} en cm`}
                         value={displayVal}
-                        onFocus={() => {
+                        onFocus={(e) => {
                           setSelectedWallIdx(idx);
                           setSelectedVertexIdx(null);
                           setWallDraft({
                             index: idx,
-                            value: String(seg.lengthCm),
+                            value: formatCmValue(seg.lengthCm),
                           });
+                          requestAnimationFrame(() => e.target.select());
                         }}
                         onChange={(e) => {
-                          setWallDraft({ index: idx, value: e.target.value });
+                          const txt = e.target.value;
+                          if (!/^\d*[.,]?\d*$/.test(txt)) return;
+                          setWallDraft({ index: idx, value: txt });
                         }}
                         onBlur={() => commitWallDraft(idx)}
                         onKeyDown={(e) => {
@@ -733,47 +731,27 @@ export function RoomDimensionsPanel({
                 </span>
                 <label className="inline-flex items-center gap-1.5">
                   Ancho recorte
-                  <input
-                    type="number"
+                  <DecimalCmInput
                     min={40}
-                    max={Math.max(40, room.widthCm - 90)}
-                    step={1}
+                    max={Math.max(40, roundCmValue(room.widthCm - 90))}
+                    step={0.5}
+                    ariaLabel="Ancho de recorte en cm"
                     value={cutoutWidthVal}
-                    onChange={(e) =>
-                      onUpdateRoom({
-                        cutoutWidthCm: Math.max(
-                          40,
-                          Math.min(
-                            room.widthCm - 90,
-                            Math.round(Number(e.target.value)) || 120,
-                          ),
-                        ),
-                      })
-                    }
-                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                    onCommit={(v) => onUpdateRoom({ cutoutWidthCm: v })}
+                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                   />
                   <span>cm</span>
                 </label>
                 <label className="inline-flex items-center gap-1.5">
                   Fondo recorte
-                  <input
-                    type="number"
+                  <DecimalCmInput
                     min={40}
-                    max={Math.max(40, room.depthCm - 90)}
-                    step={1}
+                    max={Math.max(40, roundCmValue(room.depthCm - 90))}
+                    step={0.5}
+                    ariaLabel="Fondo de recorte en cm"
                     value={cutoutDepthVal}
-                    onChange={(e) =>
-                      onUpdateRoom({
-                        cutoutDepthCm: Math.max(
-                          40,
-                          Math.min(
-                            room.depthCm - 90,
-                            Math.round(Number(e.target.value)) || 120,
-                          ),
-                        ),
-                      })
-                    }
-                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                    onCommit={(v) => onUpdateRoom({ cutoutDepthCm: v })}
+                    className="w-16 bg-[#faf8f4] border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                   />
                   <span>cm</span>
                 </label>
@@ -789,52 +767,38 @@ export function RoomDimensionsPanel({
                     </span>
                     <label className="inline-flex items-center gap-1">
                       X
-                      <input
-                        type="number"
+                      <DecimalCmInput
                         min={-550}
                         max={550}
-                        step={1}
+                        step={0.5}
+                        ariaLabel="Coordenada X en cm"
                         value={selectedVertex.xCm}
-                        onChange={(e) => {
-                          const val = Math.max(
-                            -550,
-                            Math.min(
-                              550,
-                              Math.round(Number(e.target.value)) || 0,
-                            ),
-                          );
+                        onCommit={(val) =>
                           commitCustomPolygon(
                             polygon.map((p, idx) =>
                               idx === selectedVertexIdx ? { ...p, xCm: val } : p,
                             ),
-                          );
-                        }}
-                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                          )
+                        }
+                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                       />
                     </label>
                     <label className="inline-flex items-center gap-1">
                       Z
-                      <input
-                        type="number"
+                      <DecimalCmInput
                         min={-550}
                         max={550}
-                        step={1}
+                        step={0.5}
+                        ariaLabel="Coordenada Z en cm"
                         value={selectedVertex.zCm}
-                        onChange={(e) => {
-                          const val = Math.max(
-                            -550,
-                            Math.min(
-                              550,
-                              Math.round(Number(e.target.value)) || 0,
-                            ),
-                          );
+                        onCommit={(val) =>
                           commitCustomPolygon(
                             polygon.map((p, idx) =>
                               idx === selectedVertexIdx ? { ...p, zCm: val } : p,
                             ),
-                          );
-                        }}
-                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                          )
+                        }
+                        className="w-16 bg-[#faf8f4] border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                       />
                     </label>
                     {polygon.length > 3 && (
@@ -1076,7 +1040,7 @@ export function RoomDimensionsPanel({
                         focusWallInput(idx);
                       }}
                     >
-                      P{idx + 1}·{seg.lengthCm}
+                      P{idx + 1}·{formatCmValue(seg.lengthCm)}
                     </text>
                   )}
 

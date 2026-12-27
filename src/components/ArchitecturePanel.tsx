@@ -7,6 +7,11 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  DecimalCmInput,
+  formatCmValue,
+  roundCmValue,
+} from "./DecimalCmInput";
+import {
   ARCHITECTURAL_COLOR_SWATCHES,
   ARCHITECTURAL_TEMPLATES,
   type ArchitecturalTemplate,
@@ -82,11 +87,11 @@ export function ArchitecturePanel({
             <span className="text-[#5d574e] tabular-nums whitespace-nowrap">
               {isFullHeightColumn
                 ? selectedElement.kind === "round-column"
-                  ? `Ø ${selectedElement.widthCm} × ${room.heightCm} cm`
-                  : `${selectedElement.widthCm}×${selectedElement.depthCm} × ${room.heightCm} cm`
+                  ? `Ø ${formatCmValue(selectedElement.widthCm)} × ${formatCmValue(room.heightCm)} cm`
+                  : `${formatCmValue(selectedElement.widthCm)}×${formatCmValue(selectedElement.depthCm)} × ${formatCmValue(room.heightCm)} cm`
                 : isWall
-                  ? `${selectedElement.widthCm}×${selectedElement.heightCm} cm`
-                  : `${selectedElement.widthCm}×${selectedElement.depthCm}×${selectedElement.heightCm} cm`}
+                  ? `${formatCmValue(selectedElement.widthCm)}×${formatCmValue(selectedElement.heightCm)} cm`
+                  : `${formatCmValue(selectedElement.widthCm)}×${formatCmValue(selectedElement.depthCm)}×${formatCmValue(selectedElement.heightCm)} cm`}
             </span>
           </div>
 
@@ -134,7 +139,7 @@ export function ArchitecturePanel({
                 onClick={() =>
                   isWall
                     ? onUpdateElement(selectedElement.id, {
-                        centerYCm: Math.round(room.heightCm / 2),
+                        centerYCm: roundCmValue(room.heightCm / 2),
                       })
                     : onUpdateElement(selectedElement.id, { zCm: 0 })
                 }
@@ -196,72 +201,62 @@ export function ArchitecturePanel({
           <div className="flex flex-wrap items-center gap-2">
             <label className="inline-flex items-center gap-1">
               {selectedElement.kind === "round-column" ? "Diám." : "Ancho"}
-              <input
-                type="number"
-                min={selectedElement.kind === "outlet" ? 8 : 20}
-                max={320}
-                step={5}
+              <DecimalCmInput
+                min={5}
+                max={350}
+                step={0.5}
+                ariaLabel={
+                  selectedElement.kind === "round-column"
+                    ? "Diámetro en cm"
+                    : "Ancho en cm"
+                }
                 value={selectedElement.widthCm}
-                onChange={(e) => {
-                  const nextW = Math.max(
-                    8,
-                    Math.min(320, Number(e.target.value) || 40),
-                  );
+                onCommit={(nextW) =>
                   onUpdateElement(
                     selectedElement.id,
                     selectedElement.kind === "round-column"
                       ? { widthCm: nextW, depthCm: nextW }
                       : { widthCm: nextW },
-                  );
-                }}
-                className="w-14 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  )
+                }
+                className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
               />
+              <span className="text-[10px] text-[#756e62]">cm</span>
             </label>
 
             {!isWall && selectedElement.kind !== "round-column" && (
               <label className="inline-flex items-center gap-1">
                 Fondo
-                <input
-                  type="number"
-                  min={10}
-                  max={200}
-                  step={2}
+                <DecimalCmInput
+                  min={5}
+                  max={250}
+                  step={0.5}
+                  ariaLabel="Fondo en cm"
                   value={selectedElement.depthCm}
-                  onChange={(e) =>
-                    onUpdateElement(selectedElement.id, {
-                      depthCm: Math.max(
-                        10,
-                        Math.min(200, Number(e.target.value) || 30),
-                      ),
-                    })
+                  onCommit={(nextD) =>
+                    onUpdateElement(selectedElement.id, { depthCm: nextD })
                   }
-                  className="w-14 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                 />
+                <span className="text-[10px] text-[#756e62]">cm</span>
               </label>
             )}
 
             {!isFullHeightColumn && (
               <label className="inline-flex items-center gap-1">
                 Alto
-                <input
-                  type="number"
-                  min={selectedElement.kind === "outlet" ? 8 : 30}
+                <DecimalCmInput
+                  min={5}
                   max={room.heightCm}
-                  step={5}
+                  step={0.5}
+                  ariaLabel="Alto en cm"
                   value={selectedElement.heightCm}
-                  onChange={(e) =>
-                    onUpdateElement(selectedElement.id, {
-                      heightCm: Math.max(
-                        8,
-                        Math.min(
-                          room.heightCm,
-                          Number(e.target.value) || 100,
-                        ),
-                      ),
-                    })
+                  onCommit={(nextH) =>
+                    onUpdateElement(selectedElement.id, { heightCm: nextH })
                   }
-                  className="w-14 bg-white border border-[#cfc8ba] px-1.5 py-0.5 text-xs font-mono tabular-nums text-[#1c1b18]"
+                  className="w-16 bg-white border border-[#cfc8ba] focus:border-[#1c1b18] focus:outline-none px-1.5 py-0.5 text-xs font-mono tabular-nums text-right text-[#1c1b18]"
                 />
+                <span className="text-[10px] text-[#756e62]">cm</span>
               </label>
             )}
           </div>
@@ -294,14 +289,14 @@ export function ArchitecturePanel({
                 <div className="flex justify-between mb-0.5">
                   <span>Posición en pared</span>
                   <span className="font-mono tabular-nums text-[#1c1b18]">
-                    {selectedElement.offsetXCm} cm
+                    {formatCmValue(selectedElement.offsetXCm)} cm
                   </span>
                 </div>
                 <input
                   type="range"
                   min={-maxOffsetCm}
                   max={maxOffsetCm}
-                  step={5}
+                  step={0.5}
                   value={selectedElement.offsetXCm}
                   onChange={(e) =>
                     onUpdateElement(selectedElement.id, {
@@ -314,21 +309,21 @@ export function ArchitecturePanel({
 
               {isFloorAnchored ? (
                 <div className="flex items-center text-[11px] text-[#756e62]">
-                  Anclado al suelo ({selectedElement.heightCm} cm de alto)
+                  Anclado al suelo ({formatCmValue(selectedElement.heightCm)} cm de alto)
                 </div>
               ) : (
                 <label className="text-[11px] text-[#5d574e]">
                   <div className="flex justify-between mb-0.5">
                     <span>Altura centro</span>
                     <span className="font-mono tabular-nums text-[#1c1b18]">
-                      {selectedElement.centerYCm} cm
+                      {formatCmValue(selectedElement.centerYCm)} cm
                     </span>
                   </div>
                   <input
                     type="range"
                     min={20}
                     max={Math.max(60, room.heightCm - 25)}
-                    step={5}
+                    step={0.5}
                     value={selectedElement.centerYCm}
                     onChange={(e) =>
                       onUpdateElement(selectedElement.id, {
@@ -346,14 +341,14 @@ export function ArchitecturePanel({
                 <div className="flex justify-between mb-0.5">
                   <span>Horizontal (X)</span>
                   <span className="font-mono tabular-nums text-[#1c1b18]">
-                    {selectedElement.xCm} cm
+                    {formatCmValue(selectedElement.xCm)} cm
                   </span>
                 </div>
                 <input
                   type="range"
                   min={-maxFloorX}
                   max={maxFloorX}
-                  step={5}
+                  step={0.5}
                   value={selectedElement.xCm}
                   onChange={(e) =>
                     onUpdateElement(selectedElement.id, {
@@ -367,14 +362,14 @@ export function ArchitecturePanel({
                 <div className="flex justify-between mb-0.5">
                   <span>Profundidad (Z)</span>
                   <span className="font-mono tabular-nums text-[#1c1b18]">
-                    {selectedElement.zCm} cm
+                    {formatCmValue(selectedElement.zCm)} cm
                   </span>
                 </div>
                 <input
                   type="range"
                   min={-maxFloorZ}
                   max={maxFloorZ}
-                  step={5}
+                  step={0.5}
                   value={selectedElement.zCm}
                   onChange={(e) =>
                     onUpdateElement(selectedElement.id, {
