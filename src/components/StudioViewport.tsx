@@ -28,7 +28,11 @@ import {
   type WallMountAnchor,
   type WallOpeningMetrics,
 } from "../utils/roomGeometry";
-import { clampOrientedBoxToRoomCm } from "../utils/aiLayoutSolver";
+import {
+  clampOrientedBoxToRoomCm,
+  getFloorArchObstacles,
+  type OrientedBox2D,
+} from "../utils/aiLayoutSolver";
 
 export type SelectableEntity = {
   type: "furniture" | "frame" | "architecture";
@@ -519,6 +523,7 @@ export function StudioViewport({
           widthCm: number;
           depthCm: number;
           rotationDeg: number;
+          isCircle: boolean;
           lastValidXCm: number;
           lastValidZCm: number;
           offsetX: number;
@@ -704,7 +709,9 @@ export function StudioViewport({
                   archData.kind === "round-column"
                     ? archData.widthCm
                     : archData.depthCm,
-                rotationDeg: archData.rotationDeg,
+                rotationDeg:
+                  archData.kind === "round-column" ? 0 : archData.rotationDeg,
+                isCircle: archData.kind === "round-column",
                 lastValidXCm: archData.xCm,
                 lastValidZCm: archData.zCm,
                 offsetX: targetGroup.position.x - hitPoint.x,
@@ -824,7 +831,20 @@ export function StudioViewport({
           (activeDrag.type === "architecture" &&
             activeDrag.placement === "floor")
         ) {
-          const wallClearanceCm = activeDrag.type === "architecture" ? 1 : 2;
+          const isFloorArch = activeDrag.type === "architecture";
+          const wallClearanceCm = isFloorArch ? 1 : 2;
+          const blockingObstacles: OrientedBox2D[] = isFloorArch
+            ? [
+                ...getFloorArchObstacles(architectureRef.current, activeDrag.id),
+                ...furnitureRef.current.map<OrientedBox2D>((f) => ({
+                  xCm: f.xCm,
+                  zCm: f.zCm,
+                  widthCm: f.widthCm,
+                  depthCm: f.depthCm,
+                  rotationDeg: f.rotationDeg,
+                })),
+              ]
+            : getFloorArchObstacles(architectureRef.current);
           const rawXCm = (hitPoint.x + activeDrag.offsetX) / CM_TO_M;
           const rawZCm = (hitPoint.z + activeDrag.offsetZ) / CM_TO_M;
           const clamped = clampOrientedBoxToRoomCm(
@@ -834,10 +854,16 @@ export function StudioViewport({
               widthCm: activeDrag.widthCm,
               depthCm: activeDrag.depthCm,
               rotationDeg: activeDrag.rotationDeg,
+              isCircle:
+                activeDrag.type === "architecture"
+                  ? activeDrag.isCircle
+                  : false,
             },
             currentRoom,
             wallClearanceCm,
             { xCm: activeDrag.lastValidXCm, zCm: activeDrag.lastValidZCm },
+            blockingObstacles,
+            2,
           );
           activeDrag.lastValidXCm = clamped.xCm;
           activeDrag.lastValidZCm = clamped.zCm;

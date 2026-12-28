@@ -42,6 +42,7 @@ import {
   findOptimalFloorArchPlacement,
   findOptimalFurniturePlacementWithRelocations,
   findOptimalWallMountPlacement,
+  getFloorArchObstacles,
   getFurniturePlacementPriority,
 } from "./utils/aiLayoutSolver";
 import {
@@ -633,6 +634,7 @@ export default function App() {
   const clampFurnitureItemToRoom = (
     item: FurnitureItem,
     room: RoomConfig,
+    architecture: ArchitecturalElement[],
     previousValid?: { xCm: number; zCm: number },
   ): FurnitureItem => {
     const clamped = clampOrientedBoxToRoomCm(
@@ -646,6 +648,8 @@ export default function App() {
       room,
       2,
       previousValid,
+      getFloorArchObstacles(architecture),
+      2,
     );
     return {
       ...item,
@@ -657,20 +661,25 @@ export default function App() {
   const clampArchitectureItemToRoom = (
     item: ArchitecturalElement,
     room: RoomConfig,
+    architecture: ArchitecturalElement[],
     previousValid?: { xCm: number; zCm: number },
   ): ArchitecturalElement => {
     if (item.placement === "floor") {
+      const isRound = item.kind === "round-column";
       const clamped = clampOrientedBoxToRoomCm(
         {
           xCm: item.xCm,
           zCm: item.zCm,
           widthCm: item.widthCm,
-          depthCm: item.depthCm,
-          rotationDeg: item.rotationDeg,
+          depthCm: isRound ? item.widthCm : item.depthCm,
+          rotationDeg: isRound ? 0 : item.rotationDeg,
+          isCircle: isRound,
         },
         room,
         1,
         previousValid,
+        getFloorArchObstacles(architecture, item.id),
+        2,
       );
       return {
         ...item,
@@ -746,12 +755,25 @@ export default function App() {
       rotationDeg: 0,
       colorHex: template.colorHex,
     };
-    const newEl = clampArchitectureItemToRoom(rawEl, activeRoom.room);
+    const newEl = clampArchitectureItemToRoom(
+      rawEl,
+      activeRoom.room,
+      activeRoom.architecture,
+    );
 
-    updateActiveRoomProject((r) => ({
-      ...r,
-      architecture: [...r.architecture, newEl],
-    }));
+    updateActiveRoomProject((r) => {
+      const nextArchitecture = [...r.architecture, newEl];
+      return {
+        ...r,
+        architecture: nextArchitecture,
+        furniture:
+          newEl.placement === "floor"
+            ? r.furniture.map((f) =>
+                clampFurnitureItemToRoom(f, r.room, nextArchitecture),
+              )
+            : r.furniture,
+      };
+    });
     setSelectedEntity({ type: "architecture", id: newEl.id });
     setRoomPanelMode("architecture");
     if (
@@ -789,19 +811,30 @@ export default function App() {
       patch.widthCm === undefined &&
       patch.depthCm === undefined;
 
-    updateActiveRoomProject((r) => ({
-      ...r,
-      architecture: r.architecture.map((a) => {
+    updateActiveRoomProject((r) => {
+      let updatedFloorArch = false;
+      const nextArchitecture = r.architecture.map((a) => {
         if (a.id !== id) return a;
         const merged = { ...a, ...patch };
         if (!affectsSpatial) return merged;
+        if (merged.placement === "floor") updatedFloorArch = true;
         return clampArchitectureItemToRoom(
           merged,
           r.room,
+          r.architecture,
           isPureFloorMove ? { xCm: a.xCm, zCm: a.zCm } : undefined,
         );
-      }),
-    }));
+      });
+      return {
+        ...r,
+        architecture: nextArchitecture,
+        furniture: updatedFloorArch
+          ? r.furniture.map((f) =>
+              clampFurnitureItemToRoom(f, r.room, nextArchitecture),
+            )
+          : r.furniture,
+      };
+    });
   };
 
   const handleDuplicateArchitecture = (id: string) => {
@@ -813,11 +846,24 @@ export default function App() {
       offsetXCm: src.placement === "wall" ? src.offsetXCm + 40 : src.offsetXCm,
       xCm: src.placement === "floor" ? src.xCm + 45 : src.xCm,
     };
-    const copy = clampArchitectureItemToRoom(rawCopy, activeRoom.room);
-    updateActiveRoomProject((r) => ({
-      ...r,
-      architecture: [...r.architecture, copy],
-    }));
+    const copy = clampArchitectureItemToRoom(
+      rawCopy,
+      activeRoom.room,
+      activeRoom.architecture,
+    );
+    updateActiveRoomProject((r) => {
+      const nextArchitecture = [...r.architecture, copy];
+      return {
+        ...r,
+        architecture: nextArchitecture,
+        furniture:
+          copy.placement === "floor"
+            ? r.furniture.map((f) =>
+                clampFurnitureItemToRoom(f, r.room, nextArchitecture),
+              )
+            : r.furniture,
+      };
+    });
     setSelectedEntity({ type: "architecture", id: copy.id });
   };
 
@@ -1054,6 +1100,7 @@ export default function App() {
         productUrl: item.productUrl,
       },
       activeRoom.room,
+      activeRoom.architecture,
     );
 
     updateActiveRoomProject((r) => ({
@@ -1087,6 +1134,7 @@ export default function App() {
         productUrl: item.productUrl,
       },
       activeRoom.room,
+      activeRoom.architecture,
     );
 
     updateActiveRoomProject((r) => ({
@@ -1143,6 +1191,7 @@ export default function App() {
         rotationDeg: 0,
       },
       activeRoom.room,
+      activeRoom.architecture,
     );
     updateActiveRoomProject((r) => ({
       ...r,
@@ -1174,6 +1223,7 @@ export default function App() {
         return clampFurnitureItemToRoom(
           merged,
           r.room,
+          r.architecture,
           isPureMove ? { xCm: f.xCm, zCm: f.zCm } : undefined,
         );
       }),
@@ -1256,14 +1306,18 @@ export default function App() {
       if (!affectsGeometry) {
         return { ...r, room: nextRoom };
       }
+      const nextArchitecture: ArchitecturalElement[] = [];
+      for (const a of r.architecture) {
+        nextArchitecture.push(
+          clampArchitectureItemToRoom(a, nextRoom, nextArchitecture),
+        );
+      }
       return {
         ...r,
         room: nextRoom,
+        architecture: nextArchitecture,
         furniture: r.furniture.map((f) =>
-          clampFurnitureItemToRoom(f, nextRoom),
-        ),
-        architecture: r.architecture.map((a) =>
-          clampArchitectureItemToRoom(a, nextRoom),
+          clampFurnitureItemToRoom(f, nextRoom, nextArchitecture),
         ),
       };
     });

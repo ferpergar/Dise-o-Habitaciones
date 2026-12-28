@@ -29,6 +29,8 @@ export interface OrientedBox2D {
   widthCm: number;
   depthCm: number;
   rotationDeg: number;
+  /** True for cylindrical obstacles (e.g. round-column) whose diameter is widthCm */
+  isCircle?: boolean;
   /** True when the obstacle is a soft doorway/walkway clearance rather than a solid object */
   softZone?: boolean;
 }
@@ -134,13 +136,48 @@ function segmentsIntersect(
 }
 
 /**
- * Exact 2D Separating Axis Theorem (SAT) overlap test between two oriented boxes.
+ * Exact 2D overlap test supporting OBB-vs-OBB (SAT), circle-vs-OBB (round columns), and circle-vs-circle.
  */
+function circleOverlapsObb(
+  circle: OrientedBox2D,
+  obb: OrientedBox2D,
+  minGapCm: number,
+): boolean {
+  const radius = circle.widthCm * 0.5 + minGapCm;
+  const rad = obb.rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = circle.xCm - obb.xCm;
+  const dz = circle.zCm - obb.zCm;
+  // Project circle center into OBB local frame matching getObbCorners
+  const localX = dx * cos - dz * sin;
+  const localZ = dx * sin + dz * cos;
+  const hw = obb.widthCm * 0.5;
+  const hd = obb.depthCm * 0.5;
+  const clampedX = Math.max(-hw, Math.min(hw, localX));
+  const clampedZ = Math.max(-hd, Math.min(hd, localZ));
+  const distSq = (localX - clampedX) ** 2 + (localZ - clampedZ) ** 2;
+  return distSq < radius * radius - 1e-4;
+}
+
 export function obbsOverlap(
   a: OrientedBox2D,
   b: OrientedBox2D,
   minGapCm = 0,
 ): boolean {
+  if (a.isCircle && b.isCircle) {
+    const minDist = a.widthCm * 0.5 + b.widthCm * 0.5 + minGapCm;
+    const dx = a.xCm - b.xCm;
+    const dz = a.zCm - b.zCm;
+    return dx * dx + dz * dz < minDist * minDist - 1e-4;
+  }
+  if (a.isCircle) {
+    return circleOverlapsObb(a, b, minGapCm);
+  }
+  if (b.isCircle) {
+    return circleOverlapsObb(b, a, minGapCm);
+  }
+
   const halfGap = minGapCm * 0.5;
   // Fast bounding-circle rejection
   const rA = Math.hypot(a.widthCm * 0.5 + halfGap, a.depthCm * 0.5 + halfGap);
@@ -271,8 +308,33 @@ export function isObbStrictlyInsideRoom(
 }
 
 /**
+ * Extracts impassable floor architectural obstacles (square columns, round columns, and partitions).
+ */
+export function getFloorArchObstacles(
+  architecture: ArchitecturalElement[],
+  excludeId?: string,
+): OrientedBox2D[] {
+  const obstacles: OrientedBox2D[] = [];
+  for (const a of architecture) {
+    if (a.placement !== "floor") continue;
+    if (excludeId && a.id === excludeId) continue;
+    const isRound = a.kind === "round-column";
+    obstacles.push({
+      xCm: a.xCm,
+      zCm: a.zCm,
+      widthCm: a.widthCm,
+      depthCm: isRound ? a.widthCm : a.depthCm,
+      rotationDeg: isRound ? 0 : a.rotationDeg,
+      isCircle: isRound,
+    });
+  }
+  return obstacles;
+}
+
+/**
  * Clamps any oriented box (furniture or floor-placed architecture) so ALL 4 corners and edges
- * stay strictly inside the room floor polygon with at least `wallClearanceCm` clearance from every wall.
+ * stay strictly inside the room floor polygon with at least `wallClearanceCm` clearance from every wall
+ * AND never penetrate any impassable blocking obstacles (columns, round columns, partitions, etc.).
  * Supports rectangles, L-shaped rooms, chamfers, alcoves, custom polygons, and arbitrary rotation angles.
  */
 export function clampOrientedBoxToRoomCm(
@@ -280,6 +342,8 @@ export function clampOrientedBoxToRoomCm(
   room: RoomConfig,
   wallClearanceCm = 2,
   previousValid?: { xCm: number; zCm: number },
+  blockingObstacles: OrientedBox2D[] = [],
+  obstacleClearanceCm = 2,
 ): { xCm: number; zCm: number } {
   const polygon = getRoomFloorPolygonCm(room);
   const segments = getRoomWallSegments(room);
@@ -287,15 +351,25 @@ export function clampOrientedBoxToRoomCm(
     return { xCm: box.xCm, zCm: box.zCm };
   }
 
-  const fitsAt = (xCm: number, zCm: number, clearCm = wallClearanceCm): boolean =>
-    isObbStrictlyInsideRoom(
-      { ...box, xCm, zCm },
-      polygon,
-      segments,
-      clearCm,
-    );
+  const fitsAt = (
+    xCm: number,
+    zCm: number,
+    clearCm = wallClearanceCm,
+    obsClearCm = obstacleClearanceCm,
+  ): boolean => {
+    const candidate: OrientedBox2D = { ...box, xCm, zCm };
+    if (!isObbStrictlyInsideRoom(candidate, polygon, segments, clearCm)) {
+      return false;
+    }
+    for (const obs of blockingObstacles) {
+      if (obbsOverlap(candidate, obs, obsClearCm)) {
+        return false;
+      }
+    }
+    return true;
+  };
 
-  // Fast path: already strictly inside
+  // Fast path: already strictly inside and clear of all obstacles
   if (fitsAt(box.xCm, box.zCm)) {
     return { xCm: box.xCm, zCm: box.zCm };
   }
@@ -303,8 +377,12 @@ export function clampOrientedBoxToRoomCm(
   const rad = box.rotationDeg * DEG_TO_RAD;
   const absCos = Math.abs(Math.cos(rad));
   const absSin = Math.abs(Math.sin(rad));
-  const halfSpanX = (absCos * box.widthCm + absSin * box.depthCm) * 0.5;
-  const halfSpanZ = (absSin * box.widthCm + absCos * box.depthCm) * 0.5;
+  const halfSpanX = box.isCircle
+    ? box.widthCm * 0.5
+    : (absCos * box.widthCm + absSin * box.depthCm) * 0.5;
+  const halfSpanZ = box.isCircle
+    ? box.widthCm * 0.5
+    : (absSin * box.widthCm + absCos * box.depthCm) * 0.5;
   const bounds = computePolygonBoundsCm(polygon);
 
   // Outer AABB clamp (handles 100% of rectangular rooms smoothly in O(1) with perfect wall sliding!)
@@ -326,9 +404,11 @@ export function clampOrientedBoxToRoomCm(
     return { xCm: roundHalfCm(clampedX), zCm: roundHalfCm(clampedZ) };
   }
 
-  // Smooth wall-sliding for non-rectangular rooms (L-shaped, chamfers, alcoves)
-  if (previousValid && fitsAt(previousValid.xCm, previousValid.zCm, Math.max(0.5, wallClearanceCm - 0.5))) {
-    // 1. Try sliding purely along X or purely along Z
+  // Smooth wall & column sliding when dragging from a valid previous position
+  const relaxedWall = Math.max(0.5, wallClearanceCm - 0.5);
+  const relaxedObs = Math.max(0.5, obstacleClearanceCm - 0.5);
+  if (previousValid && fitsAt(previousValid.xCm, previousValid.zCm, relaxedWall, relaxedObs)) {
+    // 1. Try sliding purely along X or purely along Z (glides cleanly along cardinal walls & square columns)
     const slideX = fitsAt(clampedX, previousValid.zCm)
       ? { xCm: clampedX, zCm: previousValid.zCm }
       : null;
@@ -349,15 +429,36 @@ export function clampOrientedBoxToRoomCm(
       return { xCm: roundHalfCm(slideZ.xCm), zCm: roundHalfCm(slideZ.zCm) };
     }
 
-    // 2. Try projecting along diagonal / slanted walls from previousValid
+    // 2. Try sliding along wall tangents & obstacle tangents (chamfers, rotated columns, round columns)
+    const moveX = box.xCm - previousValid.xCm;
+    const moveZ = box.zCm - previousValid.zCm;
+    const tangentDirs: Array<{ tx: number; tz: number }> = segments.map((s) => ({
+      tx: s.tx,
+      tz: s.tz,
+    }));
+
+    for (const obs of blockingObstacles) {
+      if (obs.isCircle) {
+        const vx = previousValid.xCm - obs.xCm;
+        const vz = previousValid.zCm - obs.zCm;
+        const vLen = Math.hypot(vx, vz);
+        if (vLen > 1e-3) {
+          tangentDirs.push({ tx: -vz / vLen, tz: vx / vLen });
+        }
+      } else if (Math.abs(obs.rotationDeg % 90) > 0.5) {
+        const oRad = obs.rotationDeg * DEG_TO_RAD;
+        const oc = Math.cos(oRad);
+        const os = Math.sin(oRad);
+        tangentDirs.push({ tx: oc, tz: -os }, { tx: os, tz: oc });
+      }
+    }
+
     let bestSlide: { xCm: number; zCm: number; distSq: number } | null = null;
-    for (const seg of segments) {
-      const moveX = box.xCm - previousValid.xCm;
-      const moveZ = box.zCm - previousValid.zCm;
-      const proj = moveX * seg.tx + moveZ * seg.tz;
+    for (const dir of tangentDirs) {
+      const proj = moveX * dir.tx + moveZ * dir.tz;
       if (Math.abs(proj) < 0.5) continue;
-      const sx = previousValid.xCm + seg.tx * proj;
-      const sz = previousValid.zCm + seg.tz * proj;
+      const sx = previousValid.xCm + dir.tx * proj;
+      const sz = previousValid.zCm + dir.tz * proj;
       if (fitsAt(sx, sz)) {
         const distSq = (sx - box.xCm) ** 2 + (sz - box.zCm) ** 2;
         if (!bestSlide || distSq < bestSlide.distSq) {
@@ -369,7 +470,7 @@ export function clampOrientedBoxToRoomCm(
       return { xCm: roundHalfCm(bestSlide.xCm), zCm: roundHalfCm(bestSlide.zCm) };
     }
 
-    // 3. Binary search along ray from previousValid -> (clampedX, clampedZ) so it stops flush against the wall
+    // 3. Binary search along ray from previousValid -> (clampedX, clampedZ) so it stops flush against the wall/column
     let lo = 0;
     let hi = 1;
     let bestX = previousValid.xCm;
@@ -389,7 +490,7 @@ export function clampOrientedBoxToRoomCm(
     return { xCm: roundHalfCm(bestX), zCm: roundHalfCm(bestZ) };
   }
 
-  // Fallback when no valid previous position exists (e.g. rotation near wall, resize, room shrink):
+  // Fallback when no valid previous position exists (e.g. rotation near wall/column, resize, room shrink, new column):
   // Expanding concentric search from clamped target to find nearest strictly valid point inside room
   const stepCm = 4;
   const maxRadiusCm = Math.max(bounds.widthCm, bounds.depthCm);
@@ -415,8 +516,11 @@ export function clampOrientedBoxToRoomCm(
     }
   }
 
-  // Last resort for oversized furniture in tiny rooms: try zero clearance before centering
-  if (wallClearanceCm > 0.5 && fitsAt(clampedX, clampedZ, 0.5)) {
+  // Last resort for tight spaces: try minimal 0.5 cm clearance before returning clamped center
+  if (
+    (wallClearanceCm > 0.5 || obstacleClearanceCm > 0.5) &&
+    fitsAt(clampedX, clampedZ, 0.5, 0.5)
+  ) {
     return { xCm: roundHalfCm(clampedX), zCm: roundHalfCm(clampedZ) };
   }
 
@@ -484,12 +588,14 @@ export function buildFloorObstacleContext(
 
   for (const a of architecture) {
     if (a.placement === "floor") {
+      const isRound = a.kind === "round-column";
       solidObstacles.push({
         xCm: a.xCm,
         zCm: a.zCm,
         widthCm: a.widthCm,
-        depthCm: a.depthCm,
-        rotationDeg: a.rotationDeg,
+        depthCm: isRound ? a.widthCm : a.depthCm,
+        rotationDeg: isRound ? 0 : a.rotationDeg,
+        isCircle: isRound,
       });
     } else if (a.kind === "door" || a.kind === "french-window") {
       const wall = a.wall ?? "north";
@@ -633,15 +739,7 @@ export function findOptimalFurniturePlacement(
 
   // Rugs cannot overlap walls, structural columns/partitions, or other rugs,
   // but CAN sit naturally underneath sofas/tables/chairs/beds.
-  const floorArchObstacles = existingArchitecture
-    .filter((a) => a.placement === "floor")
-    .map<OrientedBox2D>((a) => ({
-      xCm: a.xCm,
-      zCm: a.zCm,
-      widthCm: a.widthCm,
-      depthCm: a.depthCm,
-      rotationDeg: a.rotationDeg,
-    }));
+  const floorArchObstacles = getFloorArchObstacles(existingArchitecture);
 
   const hardObstacles = isRug
     ? [...rugObstacles, ...floorArchObstacles]
@@ -652,7 +750,8 @@ export function findOptimalFurniturePlacement(
       return false;
     }
     for (const obs of hardObstacles) {
-      if (obbsOverlap(candidate, obs, minSolidGapCm)) {
+      const gap = isRug && !rugObstacles.includes(obs) ? 2 : minSolidGapCm;
+      if (obbsOverlap(candidate, obs, gap)) {
         return false;
       }
     }
