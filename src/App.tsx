@@ -39,7 +39,7 @@ import {
 import { WallDesignerPanel } from "./components/WallDesignerPanel";
 import {
   findOptimalFloorArchPlacement,
-  findOptimalFurniturePlacement,
+  findOptimalFurniturePlacementWithRelocations,
   findOptimalWallMountPlacement,
   getFurniturePlacementPriority,
 } from "./utils/aiLayoutSolver";
@@ -1342,27 +1342,47 @@ export default function App() {
                 c.kind === "furniture" && c.id === action.catalogId,
             )
           : undefined;
+        const resolvedName = action.name ?? catalogMatch?.name ?? action.label;
+        const looksLikeNightstand = /\b(mesita|noche|nightstand|bedside|velador)\b/.test(
+          normalizeSearchText(`${action.label} ${resolvedName}`),
+        );
         const category = action.category ?? catalogMatch?.category ?? "table";
+        const rawWidthCm = roundCmValue(
+          action.widthCm ?? catalogMatch?.widthCm ?? (looksLikeNightstand ? 42 : 120),
+        );
+        const rawDepthCm = roundCmValue(
+          action.depthCm ?? catalogMatch?.depthCm ?? (looksLikeNightstand ? 42 : 70),
+        );
+        const rawHeightCm = roundCmValue(
+          action.heightCm ??
+            catalogMatch?.heightCm ??
+            (category === "rug" ? 2 : looksLikeNightstand ? 55 : 75),
+        );
         const widthCm = Math.max(
           25,
-          Math.min(320, roundCmValue(action.widthCm ?? catalogMatch?.widthCm ?? 120)),
+          Math.min(looksLikeNightstand ? 55 : 320, rawWidthCm),
         );
         const depthCm = Math.max(
           20,
-          Math.min(260, roundCmValue(action.depthCm ?? catalogMatch?.depthCm ?? 70)),
+          Math.min(looksLikeNightstand ? 50 : 260, rawDepthCm),
         );
         const heightCm = Math.max(
           2,
           Math.min(
             nextRoom.heightCm - 5,
-            roundCmValue(
-              action.heightCm ??
-                catalogMatch?.heightCm ??
-                (category === "rug" ? 2 : 75),
-            ),
+            looksLikeNightstand ? Math.min(72, rawHeightCm) : rawHeightCm,
           ),
         );
-        return { action, catalogMatch, category, widthCm, depthCm, heightCm, idx };
+        return {
+          action,
+          catalogMatch,
+          resolvedName,
+          category,
+          widthCm,
+          depthCm,
+          heightCm,
+          idx,
+        };
       });
 
       resolvedFurnitureSpecs.sort(
@@ -1372,13 +1392,23 @@ export default function App() {
       );
 
       for (const spec of resolvedFurnitureSpecs) {
-        const { action, catalogMatch, category, widthCm, depthCm, heightCm } = spec;
-        const solved = findOptimalFurniturePlacement(
+        const {
+          action,
+          catalogMatch,
+          resolvedName,
+          category,
+          widthCm,
+          depthCm,
+          heightCm,
+        } = spec;
+        const result = findOptimalFurniturePlacementWithRelocations(
           nextRoom,
           {
+            name: resolvedName,
             category,
             widthCm,
             depthCm,
+            heightCm,
             preferredXCm: action.xCm ?? 0,
             preferredZCm: action.zCm ?? 0,
             preferredRotationDeg: action.rotationDeg ?? 0,
@@ -1388,11 +1418,13 @@ export default function App() {
         );
 
         // Never force a colliding or wall-clipping item into the room
-        if (!solved) continue;
+        if (!result) continue;
+        nextFurniture = result.updatedFurniture;
+        const solved = result.placement;
 
         nextFurniture.push({
           id: makeId("furn"),
-          name: action.name ?? catalogMatch?.name ?? action.label,
+          name: resolvedName,
           series: action.series ?? catalogMatch?.series ?? "Estudio",
           retailer: action.retailer ?? catalogMatch?.retailer ?? "Estudio",
           category,
@@ -1598,12 +1630,37 @@ export default function App() {
       for (const tok of tokens) {
         if (hay.includes(tok)) score += 4;
       }
+      const boostIf = (queryTerms: string[], hayTerms: string[], pts: number) => {
+        if (
+          queryTerms.some((q) => normText.includes(q)) &&
+          hayTerms.some((t) => hay.includes(t))
+        ) {
+          score += pts;
+        }
+      };
+
+      boostIf(["mesita", "noche"], ["mesita"], 14);
+      boostIf(["armario", "ropero", "vestidor", "correder"], ["armario", "ropero", "pax", "brimnes"], 14);
+      boostIf(["chaise", "rinconer", "esquiner", "en l"], ["chaise"], 14);
+      boostIf(["puf", "puff", "reposapies", "ottoman"], ["puf", "reposapies"], 14);
+      boostIf(["banco", "descalzadora", "pie de cama"], ["banco", "descalzadora"], 14);
+      boostIf(["taburete", "barra", "isla"], ["taburete"], 14);
+      boostIf(["zapatero", "recibidor", "entrada"], ["zapatero", "consola"], 13);
+      boostIf(["tocador", "maquillaje"], ["tocador"], 14);
+      boostIf(["espejo"], ["espejo"], 14);
+      boostIf(["vitrina", "cristal"], ["vitrina"], 14);
+      boostIf(["cajonera"], ["cajonera"], 14);
+      boostIf(["auxiliar", "redond", "circular"], ["auxiliar", "redond", "gladom", "docksta"], 12);
+      boostIf(["sobremesa", "lampara de mesa", "lampara mesita", "flexo"], ["lampara de mesa", "lampara de mesita", "lampara de escritorio", "fado", "forsa"], 14);
+      boostIf(["king", "180"], ["king", "180"], 10);
+      boostIf(["individual", "juvenil", "90"], ["individual", "juvenil", "90"], 10);
+
       if (
         (normText.includes("dormitorio") || normText.includes("cama")) &&
         "category" in item &&
         (item.category === "bed" || item.category === "sideboard" || item.category === "lamp")
       ) {
-        score += 3;
+        score += hay.includes("mesita") || hay.includes("armario") ? 6 : 3;
       } else if (
         (normText.includes("despacho") || normText.includes("oficina") || normText.includes("estudio")) &&
         "category" in item &&
@@ -1614,18 +1671,18 @@ export default function App() {
       return { item, score };
     });
 
-    // Always include a balanced sample across categories + top keyword matches (max 28 items)
+    // Always include a balanced sample across categories + top keyword matches (max 34 items)
     const selectedIds = new Set<string>();
     const relevantCatalog: typeof compactCatalogSummary = [];
     for (const entry of [...scoredCatalog].sort((a, b) => b.score - a.score)) {
-      if (entry.score > 0 && relevantCatalog.length < 14) {
+      if (entry.score > 0 && relevantCatalog.length < 18) {
         selectedIds.add(entry.item.id);
         relevantCatalog.push(entry.item);
       }
     }
     const perCatCount: Record<string, number> = {};
     for (const item of compactCatalogSummary) {
-      if (relevantCatalog.length >= 28) break;
+      if (relevantCatalog.length >= 34) break;
       if (selectedIds.has(item.id)) continue;
       const catKey = item.kind === "furniture" && item.category ? item.category : "frame";
       if ((perCatCount[catKey] ?? 0) >= 2) continue;

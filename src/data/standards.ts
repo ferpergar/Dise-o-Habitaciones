@@ -299,6 +299,28 @@ export const FURNITURE_TEMPLATES: FurnitureTemplate[] = [
 		priceEur: 315
 	},
 	{
+		name: "Mesita de noche MALM 2 cajones",
+		series: "MALM",
+		retailer: "IKEA",
+		category: "sideboard",
+		widthCm: 40,
+		depthCm: 48,
+		heightCm: 55,
+		colorHex: "#cbb08c",
+		priceEur: 49
+	},
+	{
+		name: "Armario ropero PAX 2 puertas",
+		series: "PAX",
+		retailer: "IKEA",
+		category: "sideboard",
+		widthCm: 100,
+		depthCm: 60,
+		heightCm: 201,
+		colorHex: "#f1efe9",
+		priceEur: 295
+	},
+	{
 		name: "Butaca STRANDMON Lino",
 		series: "STRANDMON",
 		retailer: "IKEA",
@@ -310,6 +332,17 @@ export const FURNITURE_TEMPLATES: FurnitureTemplate[] = [
 		priceEur: 269
 	},
 	{
+		name: "Banco pie de cama STOCKSUND",
+		series: "STOCKSUND",
+		retailer: "IKEA",
+		category: "chair",
+		widthCm: 144,
+		depthCm: 49,
+		heightCm: 47,
+		colorHex: "#d5cec2",
+		priceEur: 229
+	},
+	{
 		name: "Lámpara de pie LAUTERS",
 		series: "LAUTERS",
 		retailer: "IKEA",
@@ -319,6 +352,17 @@ export const FURNITURE_TEMPLATES: FurnitureTemplate[] = [
 		heightCm: 152,
 		colorHex: "#e9e3d7",
 		priceEur: 69.99
+	},
+	{
+		name: "Lámpara de mesita ÅRSTID",
+		series: "ÅRSTID",
+		retailer: "IKEA",
+		category: "lamp",
+		widthCm: 22,
+		depthCm: 22,
+		heightCm: 55,
+		colorHex: "#f0ece3",
+		priceEur: 29.99
 	},
 	{
 		name: "Olivo de interior en maceta",

@@ -1821,7 +1821,7 @@ async function startServer() {
       ? req.body.catalogSummary
       : [];
     const catalogLines = rawCatalog
-      .slice(0, 32)
+      .slice(0, 36)
       .map((entry: unknown) => {
         if (!entry || typeof entry !== "object") return "";
         const c = entry as Record<string, unknown>;
@@ -1832,7 +1832,7 @@ async function startServer() {
       })
       .filter(Boolean)
       .join("\n")
-      .slice(0, 3600);
+      .slice(0, 4400);
 
     const enableWebSearch = shouldEnableWebSearch(
       rawMessage,
@@ -1877,11 +1877,12 @@ DISTRIBUCIÓN ÓPTIMA Y CERO SOLAPAMIENTOS (OBLIGATORIO):
 - NUNCA superpongas muebles entre sí ni con existingFurniture ni con columnas/tabiques de existingArchitecture (deja ≥10cm entre piezas y ≥60cm de paso).
 - NUNCA bloquees puertas o ventanales (deja ≥80cm libres frente a puertas/balconeras).
 - Pega sofás, camas, aparadores y estanterías mirando hacia el interior a 5-8cm de la pared libre más adecuada (ej. sofá contra pared Norte con zCm = minZ + depthCm/2 + 6 y rotationDeg = 0).
+- Mesitas de noche: usa SIEMPRE mesitas compactas de catálogo (40-48cm ancho × 35-48cm fondo × 50-70cm alto, NUNCA cómodas grandes de 80-160cm) y colócalas flanqueando ambos lados del cabecero de la cama (a ~6cm de cada lateral, misma orientación rotationDeg que la cama y espalda alineada con el cabecero).
 - Coloca mesas de centro a ~45cm delante del sofá, alfombras centradas bajo zona de sofá/cama, y lámparas/plantas en esquinas o flanqueando muebles grandes.
 - No superpongas cuadros con ventanas, puertas ni con otros cuadros en la misma pared.
 
 REGLAS:
-- Usa productos del catálogo abajo con su "catalogId" exacto cuando encajen; si no, crea piezas realistas con retailer "Estudio".
+- Usa productos del catálogo abajo con su "catalogId" exacto SOLO cuando coincidan en tipo y escala con lo que pide el usuario. NUNCA sustituyas un tipo de mueble por otro distinto ni de escala equivocada (ej.: no pongas una cómoda en lugar de mesita de noche, ni una estantería en lugar de armario ropero, ni una lámpara de pie en lugar de lámpara de mesa, ni un sillón en lugar de puf/banco/taburete); si el modelo exacto no aparece en el catálogo, crea la pieza con sus medidas reales y retailer "Estudio".
 - autoApply=true si pide añadir, poner, colocar, amueblar, pintar, quitar o aplicar directamente; autoApply=false si solo pide buscar ideas/propuestas/inspiración (rellena igualmente "actions" listas para aplicar con 1 clic).
 - Para quitar un elemento concreto usa remove_item con su targetType y targetId exacto.
 

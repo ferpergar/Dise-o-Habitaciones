@@ -366,12 +366,37 @@ export function buildFloorObstacleContext(
 }
 
 export interface FurniturePlacementRequest {
+  name?: string;
   category: FurnitureCategory;
   widthCm: number;
   depthCm: number;
+  heightCm?: number;
   preferredXCm: number;
   preferredZCm: number;
   preferredRotationDeg: number;
+}
+
+function isNightstandRequest(
+  req: FurniturePlacementRequest,
+  hasBedInRoom: boolean,
+): boolean {
+  const normName = (req.name ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (/\b(mesita|noche|nightstand|bedside|velador)\b/.test(normName)) {
+    return true;
+  }
+  if (
+    hasBedInRoom &&
+    (req.category === "sideboard" || req.category === "table") &&
+    req.widthCm <= 58 &&
+    req.depthCm <= 55 &&
+    (req.heightCm ?? 55) <= 74
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface SolvedFloorPlacement {
@@ -428,14 +453,30 @@ export function findOptimalFurniturePlacement(
     existingArchitecture,
   );
 
+  const existingBeds = existingFurniture.filter((f) => f.category === "bed");
+  const isNightstand = isNightstandRequest(req, existingBeds.length > 0);
   const isRug = req.category === "rug";
-  const isWallBacked = WALL_BACKED_CATEGORIES.has(req.category);
+  const isWallBacked = WALL_BACKED_CATEGORIES.has(req.category) || isNightstand;
   const isCornerAccent = CORNER_ACCENT_CATEGORIES.has(req.category);
 
   // Wall clearance clears the 1.6 cm baseboard + crisp visual breathing room
-  const wallClearanceCm = isRug ? 8 : isWallBacked ? 4.5 : isCornerAccent ? 5 : 8;
-  // Minimum separation between solid furniture / columns
-  const minSolidGapCm = isRug ? 0 : isCornerAccent ? 6 : 10;
+  const wallClearanceCm = isRug
+    ? 8
+    : isNightstand
+      ? 3
+      : isWallBacked
+        ? 4.5
+        : isCornerAccent
+          ? 5
+          : 8;
+  // Minimum separation between solid furniture / columns (tighter for nightstands beside a bed)
+  const minSolidGapCm = isRug
+    ? 0
+    : isNightstand
+      ? 3.5
+      : isCornerAccent
+        ? 6
+        : 10;
 
   // Rugs cannot overlap walls, structural columns/partitions, or other rugs,
   // but CAN sit naturally underneath sofas/tables/chairs/beds.
@@ -548,6 +589,62 @@ export function findOptimalFurniturePlacement(
     dCm: number,
   ): SolvedFloorPlacement | null => {
     const prefRot = normalizeAngleDeg(req.preferredRotationDeg);
+
+    // 0. Dedicated bedside flanking solver: snap nightstands flush to the left & right of the bed's headboard
+    if (isNightstand && existingBeds.length > 0) {
+      let bestFlank: OrientedBox2D | null = null;
+      let bestFlankScore = -Infinity;
+
+      for (const bed of existingBeds) {
+        const bedRot = normalizeAngleDeg(bed.rotationDeg);
+        const rad = bedRot * DEG_TO_RAD;
+        const fwdX = Math.sin(rad);
+        const fwdZ = Math.cos(rad);
+        const rightX = Math.cos(rad);
+        const rightZ = -Math.sin(rad);
+
+        for (const side of [-1, 1] as const) {
+          for (const gapCm of [6, 8, 4, 12, 16]) {
+            for (const depthShift of [0, 5]) {
+              const sideOffset = side * (bed.widthCm * 0.5 + wCm * 0.5 + gapCm);
+              const backOffset = -bed.depthCm * 0.5 + dCm * 0.5 + depthShift;
+              const cand: OrientedBox2D = {
+                xCm: roundHalfCm(bed.xCm + rightX * sideOffset + fwdX * backOffset),
+                zCm: roundHalfCm(bed.zCm + rightZ * sideOffset + fwdZ * backOffset),
+                widthCm: wCm,
+                depthCm: dCm,
+                rotationDeg: bedRot,
+              };
+              if (!isHardValid(cand)) continue;
+              const distToPref = Math.hypot(
+                cand.xCm - req.preferredXCm,
+                cand.zCm - req.preferredZCm,
+              );
+              const sc =
+                500 -
+                distToPref * 0.45 -
+                Math.abs(gapCm - 6) * 4 -
+                depthShift * 2 -
+                (blocksAnyDoor(cand) ? 450 : 0);
+              if (sc > bestFlankScore) {
+                bestFlankScore = sc;
+                bestFlank = cand;
+              }
+            }
+          }
+        }
+      }
+
+      if (bestFlank) {
+        return {
+          xCm: bestFlank.xCm,
+          zCm: bestFlank.zCm,
+          widthCm: wCm,
+          depthCm: dCm,
+          rotationDeg: bestFlank.rotationDeg,
+        };
+      }
+    }
 
     // 1. Fast path: AI's exact suggestion is already 100% valid AND doesn't block a door
     const direct: OrientedBox2D = {
@@ -700,6 +797,187 @@ export function findOptimalFurniturePlacement(
   }
 
   return null;
+}
+
+/**
+ * Places a furniture piece optimally; for nightstands when a bed is present, if a small
+ * movable accent (lamp or plant) sits in the bedside spot, cleanly relocates that accent
+ * to the nearest collision-free spot so both nightstands can flank the bed's headboard.
+ */
+export function findOptimalFurniturePlacementWithRelocations(
+  room: RoomConfig,
+  req: FurniturePlacementRequest,
+  existingFurniture: FurnitureItem[],
+  existingArchitecture: ArchitecturalElement[],
+): {
+  placement: SolvedFloorPlacement;
+  updatedFurniture: FurnitureItem[];
+} | null {
+  const existingBeds = existingFurniture.filter((f) => f.category === "bed");
+  const isNightstand = isNightstandRequest(req, existingBeds.length > 0);
+
+  if (isNightstand && existingBeds.length > 0) {
+    const polygon = getRoomFloorPolygonCm(room);
+    const segments = getRoomWallSegments(room);
+    const isNearAnyBedSide = (p: SolvedFloorPlacement): boolean =>
+      existingBeds.some((bed) => {
+        const rad = normalizeAngleDeg(bed.rotationDeg) * DEG_TO_RAD;
+        const rightX = Math.cos(rad);
+        const rightZ = -Math.sin(rad);
+        const fwdX = Math.sin(rad);
+        const fwdZ = Math.cos(rad);
+        const dx = p.xCm - bed.xCm;
+        const dz = p.zCm - bed.zCm;
+        const alongSide = Math.abs(dx * rightX + dz * rightZ);
+        const alongFwd = dx * fwdX + dz * fwdZ;
+        return (
+          alongSide <= bed.widthCm * 0.5 + p.widthCm * 0.5 + 24 &&
+          alongSide >= bed.widthCm * 0.5 + p.widthCm * 0.35 &&
+          alongFwd <= 20 &&
+          alongFwd >= -bed.depthCm * 0.5 - 10
+        );
+      });
+
+    // 1. Try direct placement first (zero relocations needed when bedside is already open)
+    const direct = findOptimalFurniturePlacement(
+      room,
+      req,
+      existingFurniture,
+      existingArchitecture,
+    );
+    if (direct && isNearAnyBedSide(direct)) {
+      return { placement: direct, updatedFurniture: existingFurniture };
+    }
+
+    // 2. If bedside was blocked only by movable accents (lamp/plant), try flanking with those accents shifted
+    const nonAccentFurniture = existingFurniture.filter(
+      (f) => !CORNER_ACCENT_CATEGORIES.has(f.category),
+    );
+    const candidateWithoutAccents = findOptimalFurniturePlacement(
+      room,
+      req,
+      nonAccentFurniture,
+      existingArchitecture,
+    );
+
+    if (candidateWithoutAccents && isNearAnyBedSide(candidateWithoutAccents)) {
+      const nsBox: OrientedBox2D = {
+        xCm: candidateWithoutAccents.xCm,
+        zCm: candidateWithoutAccents.zCm,
+        widthCm: candidateWithoutAccents.widthCm,
+        depthCm: candidateWithoutAccents.depthCm,
+        rotationDeg: candidateWithoutAccents.rotationDeg,
+      };
+      if (isObbStrictlyInsideRoom(nsBox, polygon, segments, 3)) {
+        const blockingAccents: FurnitureItem[] = [];
+        const keptFurniture: FurnitureItem[] = [];
+
+        for (const item of existingFurniture) {
+          if (
+            CORNER_ACCENT_CATEGORIES.has(item.category) &&
+            obbsOverlap(
+              nsBox,
+              {
+                xCm: item.xCm,
+                zCm: item.zCm,
+                widthCm: item.widthCm,
+                depthCm: item.depthCm,
+                rotationDeg: item.rotationDeg,
+              },
+              4,
+            )
+          ) {
+            blockingAccents.push(item);
+          } else {
+            keptFurniture.push(item);
+          }
+        }
+
+        if (blockingAccents.length > 0) {
+          const virtualNightstand: FurnitureItem = {
+            id: "__pending-ns__",
+            name: req.name ?? "Mesita de noche",
+            series: "Estudio",
+            retailer: "Estudio",
+            category: req.category,
+            widthCm: candidateWithoutAccents.widthCm,
+            depthCm: candidateWithoutAccents.depthCm,
+            heightCm: req.heightCm ?? 55,
+            xCm: candidateWithoutAccents.xCm,
+            zCm: candidateWithoutAccents.zCm,
+            rotationDeg: candidateWithoutAccents.rotationDeg,
+            colorHex: "#cbb08c",
+            priceEur: 0,
+          };
+
+          const working = [...keptFurniture, virtualNightstand];
+          const relocatedMap = new Map<string, SolvedFloorPlacement>();
+          let allRelocated = true;
+
+          for (const accent of blockingAccents) {
+            const moved = findOptimalFurniturePlacement(
+              room,
+              {
+                name: accent.name,
+                category: accent.category,
+                widthCm: accent.widthCm,
+                depthCm: accent.depthCm,
+                heightCm: accent.heightCm,
+                preferredXCm: accent.xCm,
+                preferredZCm: accent.zCm,
+                preferredRotationDeg: accent.rotationDeg,
+              },
+              working,
+              existingArchitecture,
+            );
+            if (!moved) {
+              allRelocated = false;
+              break;
+            }
+            relocatedMap.set(accent.id, moved);
+            working.push({
+              ...accent,
+              xCm: moved.xCm,
+              zCm: moved.zCm,
+              widthCm: moved.widthCm,
+              depthCm: moved.depthCm,
+              rotationDeg: moved.rotationDeg,
+            });
+          }
+
+          if (allRelocated) {
+            const updatedFurniture = existingFurniture.map((item) => {
+              const moved = relocatedMap.get(item.id);
+              if (!moved) return item;
+              return {
+                ...item,
+                xCm: moved.xCm,
+                zCm: moved.zCm,
+                widthCm: moved.widthCm,
+                depthCm: moved.depthCm,
+                rotationDeg: moved.rotationDeg,
+              };
+            });
+            return { placement: candidateWithoutAccents, updatedFurniture };
+          }
+        }
+      }
+    }
+
+    if (direct) {
+      return { placement: direct, updatedFurniture: existingFurniture };
+    }
+    return null;
+  }
+
+  const solved = findOptimalFurniturePlacement(
+    room,
+    req,
+    existingFurniture,
+    existingArchitecture,
+  );
+  if (!solved) return null;
+  return { placement: solved, updatedFurniture: existingFurniture };
 }
 
 /**
