@@ -271,6 +271,159 @@ export function isObbStrictlyInsideRoom(
 }
 
 /**
+ * Clamps any oriented box (furniture or floor-placed architecture) so ALL 4 corners and edges
+ * stay strictly inside the room floor polygon with at least `wallClearanceCm` clearance from every wall.
+ * Supports rectangles, L-shaped rooms, chamfers, alcoves, custom polygons, and arbitrary rotation angles.
+ */
+export function clampOrientedBoxToRoomCm(
+  box: OrientedBox2D,
+  room: RoomConfig,
+  wallClearanceCm = 2,
+  previousValid?: { xCm: number; zCm: number },
+): { xCm: number; zCm: number } {
+  const polygon = getRoomFloorPolygonCm(room);
+  const segments = getRoomWallSegments(room);
+  if (polygon.length < 3 || segments.length < 3) {
+    return { xCm: box.xCm, zCm: box.zCm };
+  }
+
+  const fitsAt = (xCm: number, zCm: number, clearCm = wallClearanceCm): boolean =>
+    isObbStrictlyInsideRoom(
+      { ...box, xCm, zCm },
+      polygon,
+      segments,
+      clearCm,
+    );
+
+  // Fast path: already strictly inside
+  if (fitsAt(box.xCm, box.zCm)) {
+    return { xCm: box.xCm, zCm: box.zCm };
+  }
+
+  const rad = box.rotationDeg * DEG_TO_RAD;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+  const halfSpanX = (absCos * box.widthCm + absSin * box.depthCm) * 0.5;
+  const halfSpanZ = (absSin * box.widthCm + absCos * box.depthCm) * 0.5;
+  const bounds = computePolygonBoundsCm(polygon);
+
+  // Outer AABB clamp (handles 100% of rectangular rooms smoothly in O(1) with perfect wall sliding!)
+  const minAllowedX = bounds.minX + halfSpanX + wallClearanceCm;
+  const maxAllowedX = bounds.maxX - halfSpanX - wallClearanceCm;
+  const minAllowedZ = bounds.minZ + halfSpanZ + wallClearanceCm;
+  const maxAllowedZ = bounds.maxZ - halfSpanZ - wallClearanceCm;
+
+  const clampedX =
+    minAllowedX <= maxAllowedX
+      ? Math.max(minAllowedX, Math.min(maxAllowedX, box.xCm))
+      : (bounds.minX + bounds.maxX) * 0.5;
+  const clampedZ =
+    minAllowedZ <= maxAllowedZ
+      ? Math.max(minAllowedZ, Math.min(maxAllowedZ, box.zCm))
+      : (bounds.minZ + bounds.maxZ) * 0.5;
+
+  if (fitsAt(clampedX, clampedZ)) {
+    return { xCm: roundHalfCm(clampedX), zCm: roundHalfCm(clampedZ) };
+  }
+
+  // Smooth wall-sliding for non-rectangular rooms (L-shaped, chamfers, alcoves)
+  if (previousValid && fitsAt(previousValid.xCm, previousValid.zCm, Math.max(0.5, wallClearanceCm - 0.5))) {
+    // 1. Try sliding purely along X or purely along Z
+    const slideX = fitsAt(clampedX, previousValid.zCm)
+      ? { xCm: clampedX, zCm: previousValid.zCm }
+      : null;
+    const slideZ = fitsAt(previousValid.xCm, clampedZ)
+      ? { xCm: previousValid.xCm, zCm: clampedZ }
+      : null;
+
+    if (slideX && slideZ) {
+      const dX = (slideX.xCm - box.xCm) ** 2 + (slideX.zCm - box.zCm) ** 2;
+      const dZ = (slideZ.xCm - box.xCm) ** 2 + (slideZ.zCm - box.zCm) ** 2;
+      const chosen = dX <= dZ ? slideX : slideZ;
+      return { xCm: roundHalfCm(chosen.xCm), zCm: roundHalfCm(chosen.zCm) };
+    }
+    if (slideX) {
+      return { xCm: roundHalfCm(slideX.xCm), zCm: roundHalfCm(slideX.zCm) };
+    }
+    if (slideZ) {
+      return { xCm: roundHalfCm(slideZ.xCm), zCm: roundHalfCm(slideZ.zCm) };
+    }
+
+    // 2. Try projecting along diagonal / slanted walls from previousValid
+    let bestSlide: { xCm: number; zCm: number; distSq: number } | null = null;
+    for (const seg of segments) {
+      const moveX = box.xCm - previousValid.xCm;
+      const moveZ = box.zCm - previousValid.zCm;
+      const proj = moveX * seg.tx + moveZ * seg.tz;
+      if (Math.abs(proj) < 0.5) continue;
+      const sx = previousValid.xCm + seg.tx * proj;
+      const sz = previousValid.zCm + seg.tz * proj;
+      if (fitsAt(sx, sz)) {
+        const distSq = (sx - box.xCm) ** 2 + (sz - box.zCm) ** 2;
+        if (!bestSlide || distSq < bestSlide.distSq) {
+          bestSlide = { xCm: sx, zCm: sz, distSq };
+        }
+      }
+    }
+    if (bestSlide) {
+      return { xCm: roundHalfCm(bestSlide.xCm), zCm: roundHalfCm(bestSlide.zCm) };
+    }
+
+    // 3. Binary search along ray from previousValid -> (clampedX, clampedZ) so it stops flush against the wall
+    let lo = 0;
+    let hi = 1;
+    let bestX = previousValid.xCm;
+    let bestZ = previousValid.zCm;
+    for (let iter = 0; iter < 9; iter++) {
+      const mid = (lo + hi) * 0.5;
+      const mx = previousValid.xCm + (clampedX - previousValid.xCm) * mid;
+      const mz = previousValid.zCm + (clampedZ - previousValid.zCm) * mid;
+      if (fitsAt(mx, mz)) {
+        bestX = mx;
+        bestZ = mz;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return { xCm: roundHalfCm(bestX), zCm: roundHalfCm(bestZ) };
+  }
+
+  // Fallback when no valid previous position exists (e.g. rotation near wall, resize, room shrink):
+  // Expanding concentric search from clamped target to find nearest strictly valid point inside room
+  const stepCm = 4;
+  const maxRadiusCm = Math.max(bounds.widthCm, bounds.depthCm);
+  for (let r = stepCm; r <= maxRadiusCm; r += stepCm) {
+    const dirs = r <= 24 ? 16 : 24;
+    let ringBest: { xCm: number; zCm: number; distSq: number } | null = null;
+    for (let k = 0; k < dirs; k++) {
+      const a = (k * Math.PI * 2) / dirs;
+      const cx = clampedX + Math.cos(a) * r;
+      const cz = clampedZ + Math.sin(a) * r;
+      if (cx < bounds.minX || cx > bounds.maxX || cz < bounds.minZ || cz > bounds.maxZ) {
+        continue;
+      }
+      if (fitsAt(cx, cz)) {
+        const distSq = (cx - box.xCm) ** 2 + (cz - box.zCm) ** 2;
+        if (!ringBest || distSq < ringBest.distSq) {
+          ringBest = { xCm: cx, zCm: cz, distSq };
+        }
+      }
+    }
+    if (ringBest) {
+      return { xCm: roundHalfCm(ringBest.xCm), zCm: roundHalfCm(ringBest.zCm) };
+    }
+  }
+
+  // Last resort for oversized furniture in tiny rooms: try zero clearance before centering
+  if (wallClearanceCm > 0.5 && fitsAt(clampedX, clampedZ, 0.5)) {
+    return { xCm: roundHalfCm(clampedX), zCm: roundHalfCm(clampedZ) };
+  }
+
+  return { xCm: roundHalfCm(clampedX), zCm: roundHalfCm(clampedZ) };
+}
+
+/**
  * Computes minimum distance from any corner of the OBB to the room perimeter.
  */
 function minDistanceToWalls(

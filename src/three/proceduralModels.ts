@@ -13,7 +13,9 @@ import type {
 } from "../types/studio";
 import {
   getWallMountAnchor,
+  getWallOpeningMetrics,
   resolveWallSegmentIndex,
+  WALL_THICKNESS_M,
 } from "../utils/roomGeometry";
 import { createArtworkTexture, createWoolRugTexture } from "./proceduralTextures";
 
@@ -1596,10 +1598,18 @@ export function buildArchitectureGroup(
 
   const rh = room.heightCm * CM_TO_M;
 
-  const w = Math.max(0.05, el.widthCm * CM_TO_M);
+  const openingMetrics =
+    el.placement === "wall"
+      ? getWallOpeningMetrics(el, room, WALL_THICKNESS_M)
+      : null;
+
+  const w = openingMetrics
+    ? openingMetrics.widthM
+    : Math.max(0.05, el.widthCm * CM_TO_M);
   const d = Math.max(0.02, el.depthCm * CM_TO_M);
-  const h =
-    el.kind === "column" || el.kind === "round-column"
+  const h = openingMetrics
+    ? openingMetrics.heightM
+    : el.kind === "column" || el.kind === "round-column"
       ? rh
       : Math.min(rh, Math.max(0.05, el.heightCm * CM_TO_M));
 
@@ -1621,47 +1631,43 @@ export function buildArchitectureGroup(
   let selCenterZ = 0;
 
   if (el.kind === "window" || el.kind === "french-window") {
-    const frameT = 0.055;
-    const frameD = 0.058;
+    const wallT = WALL_THICKNESS_M;
+    const wallMidZ = -wallT * 0.5;
+    const frameT = 0.052;
+    const frameD = wallT + 0.012; // Spans cleanly from exterior face to interior face inside the cutout
     const innerW = Math.max(0.14, w - frameT * 2);
     const innerH = Math.max(0.14, h - frameT * 2);
 
-    // Exterior daylight sky backing (slight warm/cool tint depending on lighting)
-    const skyColor =
+    // True translucent architectural glazing seated inside the wall cavity (see-through from inside & outside)
+    const glassTint =
       room.lightingPreset === "evening"
-        ? 0x45566c
+        ? 0x7f9bb8
         : room.lightingPreset === "warm"
-          ? 0xf3e8d8
-          : 0xdce9f2;
-    const skyBacking = new THREE.Mesh(
-      new THREE.PlaneGeometry(innerW, innerH),
-      new THREE.MeshBasicMaterial({ color: skyColor }),
-    );
-    skyBacking.position.z = 0.01;
-    group.add(skyBacking);
-
-    // Subtle glass sheen pane
+          ? 0xf4eadb
+          : 0xd8eaf5;
     const glassPane = new THREE.Mesh(
       new THREE.PlaneGeometry(innerW, innerH),
       new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
+        color: glassTint,
         roughness: 0.06,
         metalness: 0.08,
         transparent: true,
-        opacity: 0.16,
+        opacity: 0.24,
         depthWrite: false,
+        side: THREE.DoubleSide,
       }),
     );
-    glassPane.position.z = 0.022;
+    glassPane.position.z = wallMidZ - 0.004;
     group.add(glassPane);
 
-    // 4-bar architectural window frame
+    // Full-depth architectural jamb frame embedded inside the wall opening
     const topBar = new THREE.Mesh(
       new THREE.BoxGeometry(w, frameT, frameD),
       primaryMat,
     );
-    topBar.position.set(0, h / 2 - frameT / 2, frameD / 2);
+    topBar.position.set(0, h / 2 - frameT / 2, wallMidZ);
     topBar.castShadow = true;
+    topBar.receiveShadow = true;
 
     const bottomBar = topBar.clone();
     bottomBar.position.y = -h / 2 + frameT / 2;
@@ -1670,61 +1676,98 @@ export function buildArchitectureGroup(
       new THREE.BoxGeometry(frameT, innerH, frameD),
       primaryMat,
     );
-    leftBar.position.set(-w / 2 + frameT / 2, 0, frameD / 2);
+    leftBar.position.set(-w / 2 + frameT / 2, 0, wallMidZ);
     leftBar.castShadow = true;
+    leftBar.receiveShadow = true;
 
     const rightBar = leftBar.clone();
     rightBar.position.x = w / 2 - frameT / 2;
 
     group.add(topBar, bottomBar, leftBar, rightBar);
 
-    // Central mullion + horizontal bar for double-leaf look
+    // Slim interior & exterior casing overlap (10 mm proud) so wall seams stay crisp
+    const trimMat = primaryMat.clone();
+    const trimT = 0.022;
+    const trimD = 0.01;
+    const trimOverlap = 0.014;
+    for (const tz of [trimD * 0.5, -wallT - trimD * 0.5]) {
+      const tTop = new THREE.Mesh(
+        new THREE.BoxGeometry(w + trimOverlap * 2, trimT, trimD),
+        trimMat,
+      );
+      tTop.position.set(0, h / 2 + trimOverlap - trimT / 2, tz);
+      const tBot = tTop.clone();
+      tBot.position.y = -h / 2 - trimOverlap + trimT / 2;
+      const tL = new THREE.Mesh(
+        new THREE.BoxGeometry(trimT, h + trimOverlap * 2 - trimT * 2, trimD),
+        trimMat,
+      );
+      tL.position.set(-w / 2 - trimOverlap + trimT / 2, 0, tz);
+      const tR = tL.clone();
+      tR.position.x = w / 2 + trimOverlap - trimT / 2;
+      group.add(tTop, tBot, tL, tR);
+    }
+
+    // Recessed inner sash mullions seated in the middle of the wall reveal
+    const sashD = 0.036;
     if (w >= 0.85) {
       const mullion = new THREE.Mesh(
-        new THREE.BoxGeometry(0.038, innerH, 0.042),
+        new THREE.BoxGeometry(0.038, innerH, sashD),
         primaryMat,
       );
-      mullion.position.set(0, 0, 0.032);
+      mullion.position.set(0, 0, wallMidZ);
+      mullion.castShadow = true;
       group.add(mullion);
     }
     if (el.kind === "french-window" || h >= 1.5) {
       const transom = new THREE.Mesh(
-        new THREE.BoxGeometry(innerW, 0.032, 0.036),
+        new THREE.BoxGeometry(innerW, 0.032, sashD * 0.9),
         primaryMat,
       );
-      transom.position.set(0, -h * 0.14, 0.032);
+      transom.position.set(0, -h * 0.14, wallMidZ);
       group.add(transom);
     }
 
-    // Minimalist handle on mullion/side
+    // Minimalist handle recessed inside the interior reveal (does not protrude into the room)
     const handleMat = new THREE.MeshStandardMaterial({
       color: 0x9b9a96,
       roughness: 0.28,
       metalness: 0.82,
     });
     const handle = new THREE.Mesh(
-      new THREE.BoxGeometry(0.016, 0.11, 0.024),
+      new THREE.BoxGeometry(0.015, 0.11, 0.022),
       handleMat,
     );
-    handle.position.set(w >= 0.85 ? 0.024 : w / 2 - frameT * 0.6, -0.04, 0.062);
+    handle.position.set(
+      w >= 0.85 ? 0.024 : w / 2 - frameT * 0.6,
+      -0.04,
+      wallMidZ + sashD * 0.5 + 0.01,
+    );
     group.add(handle);
 
-    // Interior sill for standard window
+    // Architectural window sill spanning the wall cavity with a subtle 3.2 cm interior lip
     if (el.kind === "window") {
+      const sillLipIn = 0.032;
+      const sillLipOut = 0.018;
+      const sillDepth = wallT + sillLipIn + sillLipOut;
       const sill = new THREE.Mesh(
-        new THREE.BoxGeometry(w + 0.06, 0.032, 0.095),
+        new THREE.BoxGeometry(w + 0.055, 0.028, sillDepth),
         primaryMat,
       );
-      sill.position.set(0, -h / 2 - 0.016, 0.048);
+      sill.position.set(
+        0,
+        -h / 2 - 0.014,
+        -wallT - sillLipOut + sillDepth * 0.5,
+      );
       sill.castShadow = true;
       sill.receiveShadow = true;
       group.add(sill);
     }
 
-    selW = w + 0.06;
-    selH = h + 0.06;
-    selD = 0.095;
-    selCenterZ = 0.045;
+    selW = w + 0.04;
+    selH = h + 0.04;
+    selD = wallT + 0.04;
+    selCenterZ = wallMidZ;
   } else if (el.kind === "radiator") {
     const radDepth = Math.max(0.075, Math.min(0.16, d));
     const finCount = Math.max(4, Math.min(26, Math.round(w / 0.068)));
@@ -1784,77 +1827,106 @@ export function buildArchitectureGroup(
     selD = radDepth + 0.03;
     selCenterZ = radDepth / 2;
   } else if (el.kind === "door") {
-    const casingW = 0.072;
-    const casingD = 0.044;
-    const leafW = Math.max(0.4, w - casingW * 2);
-    const leafH = Math.max(1.2, h - casingW);
+    const wallT = WALL_THICKNESS_M;
+    const wallMidZ = -wallT * 0.5;
+    const jambT = 0.034;
+    const trimW = 0.058;
+    const trimD = 0.014;
+    const trimOverlap = trimW - jambT;
+    const leafW = Math.max(0.36, w - jambT * 2);
+    const leafH = Math.max(1.2, h - jambT);
 
-    // Architrave casing (left, right, top)
-    const leftCasing = new THREE.Mesh(
-      new THREE.BoxGeometry(casingW, h, casingD),
+    // Full-depth door jamb lining (galce) seated strictly inside the carved wall opening
+    const leftJamb = new THREE.Mesh(
+      new THREE.BoxGeometry(jambT, h, wallT + 0.004),
       primaryMat,
     );
-    leftCasing.position.set(-w / 2 + casingW / 2, 0, casingD / 2);
-    const rightCasing = leftCasing.clone();
-    rightCasing.position.x = w / 2 - casingW / 2;
-    const topCasing = new THREE.Mesh(
-      new THREE.BoxGeometry(w, casingW, casingD),
+    leftJamb.position.set(-w / 2 + jambT / 2, 0, wallMidZ);
+    const rightJamb = leftJamb.clone();
+    rightJamb.position.x = w / 2 - jambT / 2;
+    const topJamb = new THREE.Mesh(
+      new THREE.BoxGeometry(w, jambT, wallT + 0.004),
       primaryMat,
     );
-    topCasing.position.set(0, h / 2 - casingW / 2, casingD / 2);
-    group.add(leftCasing, rightCasing, topCasing);
+    topJamb.position.set(0, h / 2 - jambT / 2, wallMidZ);
+    group.add(leftJamb, rightJamb, topJamb);
 
-    // Door leaf panel (slightly warmer/recessed)
+    // Slim architectural architrave trim (tapajuntas) on BOTH interior and exterior wall faces
+    for (const tz of [trimD * 0.5, -wallT - trimD * 0.5]) {
+      const leftTrim = new THREE.Mesh(
+        new THREE.BoxGeometry(trimW, h + trimOverlap, trimD),
+        primaryMat,
+      );
+      leftTrim.position.set(-w / 2 - trimOverlap + trimW / 2, trimOverlap * 0.5, tz);
+      const rightTrim = leftTrim.clone();
+      rightTrim.position.x = w / 2 + trimOverlap - trimW / 2;
+      const topTrim = new THREE.Mesh(
+        new THREE.BoxGeometry(w + trimOverlap * 2, trimW, trimD),
+        primaryMat,
+      );
+      topTrim.position.set(0, h / 2 + trimOverlap - trimW / 2, tz);
+      group.add(leftTrim, rightTrim, topTrim);
+    }
+
+    // Recessed door leaf seated inside the wall thickness (visible from both inside & outside)
     const leafMat = primaryMat.clone();
     leafMat.color.offsetHSL(0, 0, -0.025);
+    const leafThickness = 0.042;
+    const leafZ = -wallT * 0.45;
     const leaf = new THREE.Mesh(
-      new THREE.BoxGeometry(leafW, leafH, 0.028),
+      new THREE.BoxGeometry(leafW, leafH, leafThickness),
       leafMat,
     );
-    leaf.position.set(0, -casingW / 2, 0.016);
+    leaf.position.set(0, -jambT / 2, leafZ);
+    leaf.castShadow = true;
     leaf.receiveShadow = true;
     group.add(leaf);
 
-    // Subtle inset architectural molding rectangle
+    // Subtle inset architectural molding rectangle on BOTH faces of the door leaf
     const insetMat = leafMat.clone();
     insetMat.color.offsetHSL(0, 0, -0.035);
-    const inset = new THREE.Mesh(
-      new THREE.BoxGeometry(leafW * 0.72, leafH * 0.78, 0.008),
-      insetMat,
-    );
-    inset.position.set(0, -casingW / 2, 0.032);
-    group.add(inset);
+    for (const side of [-1, 1]) {
+      const inset = new THREE.Mesh(
+        new THREE.BoxGeometry(leafW * 0.72, leafH * 0.78, 0.006),
+        insetMat,
+      );
+      inset.position.set(0, -jambT / 2, leafZ + side * (leafThickness * 0.5 + 0.002));
+      group.add(inset);
+    }
 
-    // Lever door handle at ~102 cm from floor
+    // Brass lever door handles on BOTH interior and exterior faces at ~102 cm from floor
     const handleMat = new THREE.MeshStandardMaterial({
       color: 0xc2a66c,
       roughness: 0.24,
       metalness: 0.85,
     });
     const handleY = Math.min(h / 2 - 0.3, 1.02 - h / 2);
-    const rosette = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.024, 0.024, 0.012, 16),
-      handleMat,
-    );
-    rosette.rotation.x = Math.PI / 2;
-    rosette.position.set(leafW / 2 - 0.085, handleY, 0.034);
-    const lever = new THREE.Mesh(
-      new THREE.BoxGeometry(0.11, 0.016, 0.016),
-      handleMat,
-    );
-    lever.position.set(leafW / 2 - 0.13, handleY, 0.056);
-    const neck = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.008, 0.008, 0.028, 10),
-      handleMat,
-    );
-    neck.rotation.x = Math.PI / 2;
-    neck.position.set(leafW / 2 - 0.085, handleY, 0.044);
-    group.add(rosette, lever, neck);
+    for (const side of [-1, 1]) {
+      const faceZ = leafZ + side * (leafThickness * 0.5);
+      const rosette = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.022, 0.022, 0.01, 16),
+        handleMat,
+      );
+      rosette.rotation.x = Math.PI / 2;
+      rosette.position.set(leafW / 2 - 0.085, handleY, faceZ + side * 0.005);
+      const neck = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.007, 0.007, 0.024, 10),
+        handleMat,
+      );
+      neck.rotation.x = Math.PI / 2;
+      neck.position.set(leafW / 2 - 0.085, handleY, faceZ + side * 0.018);
+      const lever = new THREE.Mesh(
+        new THREE.BoxGeometry(0.105, 0.015, 0.014),
+        handleMat,
+      );
+      lever.position.set(leafW / 2 - 0.128, handleY, faceZ + side * 0.03);
+      group.add(rosette, lever, neck);
+    }
 
-    selW = w + 0.05;
-    selH = h + 0.04;
-    selD = 0.07;
-    selCenterZ = 0.035;
+    selW = w + trimOverlap * 2 + 0.02;
+    selH = h + trimOverlap + 0.02;
+    selD = wallT + trimD * 2 + 0.02;
+    selCenterZ = wallMidZ;
   } else if (el.kind === "outlet") {
     const plate = new THREE.Mesh(
       new THREE.BoxGeometry(w, h, 0.014),
@@ -1964,18 +2036,25 @@ export function buildArchitectureGroup(
   if (el.placement === "wall") {
     const wall = el.wall ?? "north";
     const anchor = getWallMountAnchor(room, wall, resolvedWallIndex);
-    const offsetM = el.offsetXCm * CM_TO_M;
+    const offsetM = openingMetrics
+      ? openingMetrics.offsetXCm * CM_TO_M
+      : el.offsetXCm * CM_TO_M;
     const floorAnchored = el.kind === "door" || el.kind === "french-window";
-    const yM = floorAnchored ? h / 2 : el.centerYCm * CM_TO_M;
+    const yM = openingMetrics
+      ? openingMetrics.centerYM
+      : floorAnchored
+        ? h / 2
+        : el.centerYCm * CM_TO_M;
+    const inwardOffsetM = openingMetrics ? 0 : 0.002;
 
     group.position.set(
       anchor.anchorXCm * CM_TO_M +
         anchor.rightX * offsetM +
-        anchor.inwardX * 0.002,
+        anchor.inwardX * inwardOffsetM,
       yM,
       anchor.anchorZCm * CM_TO_M +
         anchor.rightZ * offsetM +
-        anchor.inwardZ * 0.002,
+        anchor.inwardZ * inwardOffsetM,
     );
     group.rotation.y = anchor.rotY;
   } else {

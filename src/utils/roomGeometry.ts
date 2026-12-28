@@ -1,4 +1,5 @@
 import type {
+  ArchitecturalElement,
   FloorPointCm,
   RoomConfig,
   RoomShapeType,
@@ -30,6 +31,23 @@ export interface PolygonBoundsCm {
   maxZ: number;
   widthCm: number;
   depthCm: number;
+}
+
+export const WALL_THICKNESS_M = 0.1;
+
+export interface WallOpeningMetrics {
+  segmentIndex: number;
+  widthM: number;
+  heightM: number;
+  s0: number;
+  s1: number;
+  centerS: number;
+  y0: number;
+  y1: number;
+  centerYM: number;
+  offsetXCm: number;
+  minCenterS: number;
+  maxCenterS: number;
 }
 
 export interface RoomWallSegment {
@@ -847,4 +865,113 @@ export function updatePolygonWallLengthRectified(
   }
   return result;
 }
+
+export function isRecessedWallOpening(el: ArchitecturalElement): boolean {
+  return (
+    el.placement === "wall" &&
+    (el.kind === "window" || el.kind === "french-window" || el.kind === "door")
+  );
+}
+
+/**
+ * Computes the exact miter-safe opening rectangle along its host wall segment in meters,
+ * guaranteed to match both the carved wall opening in StudioViewport and the embedded
+ * door/window assembly in proceduralModels.ts.
+ */
+export function getWallOpeningMetrics(
+  el: ArchitecturalElement,
+  room: RoomConfig,
+  wallThicknessM = WALL_THICKNESS_M,
+): WallOpeningMetrics | null {
+  if (!isRecessedWallOpening(el)) return null;
+  const segments = getRoomWallSegments(room);
+  const segCount = segments.length;
+  if (segCount === 0) return null;
+
+  const segIndex = resolveWallSegmentIndex(
+    room,
+    el.wall ?? "north",
+    el.wallIndex,
+  );
+  const posInArr = segments.findIndex((s) => s.index === segIndex);
+  const idx = posInArr >= 0 ? posInArr : 0;
+  const seg = segments[idx];
+  const prev = segments[(idx - 1 + segCount) % segCount];
+  const next = segments[(idx + 1) % segCount];
+
+  const cmToM = 0.01;
+  const L = seg.lengthCm * cmToM;
+  const rh = room.heightCm * cmToM;
+
+  // Compute outer miter projection along segment tangent so openings never pierce a concave corner miter
+  const calcMiterProj = (
+    outA_x: number,
+    outA_z: number,
+    outB_x: number,
+    outB_z: number,
+  ): number => {
+    const bx = outA_x + outB_x;
+    const bz = outA_z + outB_z;
+    const denom = Math.max(0.25, 1 + outA_x * outB_x + outA_z * outB_z);
+    const scale = Math.min(wallThicknessM / denom, wallThicknessM * 3);
+    return (bx * scale) * seg.tx + (bz * scale) * seg.tz;
+  };
+
+  const qStartS = calcMiterProj(
+    prev.outwardX,
+    prev.outwardZ,
+    seg.outwardX,
+    seg.outwardZ,
+  );
+  const qEndS =
+    L +
+    calcMiterProj(
+      seg.outwardX,
+      seg.outwardZ,
+      next.outwardX,
+      next.outwardZ,
+    );
+
+  const minS = Math.max(0.04, qStartS + 0.02);
+  const maxS = Math.min(L - 0.04, qEndS - 0.02);
+  const usableSpan = maxS - minS;
+  if (usableSpan < 0.24) return null;
+
+  const widthM = Math.max(0.2, Math.min(usableSpan, el.widthCm * cmToM));
+  const maxHeightM = Math.max(0.24, rh - 0.04);
+  const heightM = Math.max(0.2, Math.min(maxHeightM, el.heightCm * cmToM));
+
+  const minCenterS = minS + widthM * 0.5;
+  const maxCenterS = maxS - widthM * 0.5;
+  const rawCenterS = L * 0.5 + el.offsetXCm * cmToM;
+  const centerS = Math.max(minCenterS, Math.min(maxCenterS, rawCenterS));
+
+  const floorAnchored = el.kind === "door" || el.kind === "french-window";
+  let y0: number;
+  let y1: number;
+  if (floorAnchored) {
+    y0 = 0;
+    y1 = heightM;
+  } else {
+    const rawY0 = el.centerYCm * cmToM - heightM * 0.5;
+    y0 = Math.max(0.05, Math.min(rh - 0.04 - heightM, rawY0));
+    y1 = y0 + heightM;
+  }
+
+  return {
+    segmentIndex: seg.index,
+    widthM,
+    heightM,
+    s0: centerS - widthM * 0.5,
+    s1: centerS + widthM * 0.5,
+    centerS,
+    y0,
+    y1,
+    centerYM: (y0 + y1) * 0.5,
+    offsetXCm: (centerS - L * 0.5) / cmToM,
+    minCenterS,
+    maxCenterS,
+  };
+}
+
 

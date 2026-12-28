@@ -16,15 +16,19 @@ import {
   buildWallFrameGroup,
 } from "../three/proceduralModels";
 import { createOakFloorTexture } from "../three/proceduralTextures";
-import { CM_TO_M } from "../data/standards";
+import { CM_TO_M, getEffectiveFrameDimensions } from "../data/standards";
 import {
-  clampPointToPolygonCm,
   computePolygonBoundsCm,
   getRoomFloorPolygonCm,
   getRoomWallSegments,
   getWallMountAnchor,
+  getWallOpeningMetrics,
+  isRecessedWallOpening,
+  WALL_THICKNESS_M,
   type WallMountAnchor,
+  type WallOpeningMetrics,
 } from "../utils/roomGeometry";
+import { clampOrientedBoxToRoomCm } from "../utils/aiLayoutSolver";
 
 export type SelectableEntity = {
   type: "furniture" | "frame" | "architecture";
@@ -136,6 +140,8 @@ export function StudioViewport({
   onMoveArchitectureRef.current = onMoveArchitecture;
   const roomRef = useRef(room);
   roomRef.current = room;
+  const furnitureRef = useRef(furniture);
+  furnitureRef.current = furniture;
   const framesRef = useRef(frames);
   framesRef.current = frames;
   const architectureRef = useRef(architecture);
@@ -475,6 +481,11 @@ export function StudioViewport({
           type: "furniture";
           id: string;
           group: THREE.Object3D;
+          widthCm: number;
+          depthCm: number;
+          rotationDeg: number;
+          lastValidXCm: number;
+          lastValidZCm: number;
           offsetX: number;
           offsetZ: number;
           pointerId: number;
@@ -488,6 +499,11 @@ export function StudioViewport({
           wall: WallId;
           anchor: WallMountAnchor;
           group: THREE.Object3D;
+          minAxisM: number;
+          maxAxisM: number;
+          minYM: number;
+          maxYM: number;
+          inwardOffsetM: number;
           offsetAxis: number;
           offsetY: number;
           pointerId: number;
@@ -500,6 +516,11 @@ export function StudioViewport({
           placement: "floor";
           id: string;
           group: THREE.Object3D;
+          widthCm: number;
+          depthCm: number;
+          rotationDeg: number;
+          lastValidXCm: number;
+          lastValidZCm: number;
           offsetX: number;
           offsetZ: number;
           pointerId: number;
@@ -515,6 +536,11 @@ export function StudioViewport({
           wall: WallId;
           anchor: WallMountAnchor;
           group: THREE.Object3D;
+          minAxisM: number;
+          maxAxisM: number;
+          minYM: number;
+          maxYM: number;
+          inwardOffsetM: number;
           offsetAxis: number;
           offsetY: number;
           pointerId: number;
@@ -588,6 +614,9 @@ export function StudioViewport({
           const currentRoom = roomRef.current;
 
           if (ud.entityType === "furniture") {
+            const furnData = furnitureRef.current.find((f) => f.id === ud.entityId);
+            if (!furnData) return;
+
             dragPlane.set(floorNormal, 0);
             if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
 
@@ -595,6 +624,11 @@ export function StudioViewport({
               type: "furniture",
               id: ud.entityId,
               group: targetGroup,
+              widthCm: furnData.widthCm,
+              depthCm: furnData.depthCm,
+              rotationDeg: furnData.rotationDeg,
+              lastValidXCm: furnData.xCm,
+              lastValidZCm: furnData.zCm,
               offsetX: targetGroup.position.x - hitPoint.x,
               offsetZ: targetGroup.position.z - hitPoint.z,
               pointerId: e.pointerId,
@@ -625,6 +659,12 @@ export function StudioViewport({
             const hitAxis =
               (hitPoint.x - anchorXM) * anchor.rightX +
               (hitPoint.z - anchorZM) * anchor.rightZ;
+            const { displayWidthCm, displayHeightCm } =
+              getEffectiveFrameDimensions(frameData);
+            const halfW = displayWidthCm * CM_TO_M * 0.5;
+            const halfH = displayHeightCm * CM_TO_M * 0.5;
+            const maxAxis = Math.max(0, anchor.spanCm * CM_TO_M * 0.5 - halfW - 0.04);
+            const roomH = currentRoom.heightCm * CM_TO_M;
 
             activeDrag = {
               type: "frame",
@@ -632,6 +672,11 @@ export function StudioViewport({
               wall: frameData.wall,
               anchor,
               group: targetGroup,
+              minAxisM: -maxAxis,
+              maxAxisM: maxAxis,
+              minYM: Math.max(0.45, halfH + 0.14),
+              maxYM: Math.max(0.55, roomH - halfH - 0.1),
+              inwardOffsetM: 0.002,
               offsetAxis: currentAxis - hitAxis,
               offsetY: targetGroup.position.y - hitPoint.y,
               pointerId: e.pointerId,
@@ -654,6 +699,14 @@ export function StudioViewport({
                 placement: "floor",
                 id: ud.entityId,
                 group: targetGroup,
+                widthCm: archData.widthCm,
+                depthCm:
+                  archData.kind === "round-column"
+                    ? archData.widthCm
+                    : archData.depthCm,
+                rotationDeg: archData.rotationDeg,
+                lastValidXCm: archData.xCm,
+                lastValidZCm: archData.zCm,
                 offsetX: targetGroup.position.x - hitPoint.x,
                 offsetZ: targetGroup.position.z - hitPoint.z,
                 pointerId: e.pointerId,
@@ -668,13 +721,19 @@ export function StudioViewport({
                 wall,
                 archData.wallIndex,
               );
+              const opening = getWallOpeningMetrics(
+                archData,
+                currentRoom,
+                WALL_THICKNESS_M,
+              );
+              const inwardOffsetM = opening ? 0 : 0.002;
               const anchorXM = anchor.anchorXCm * CM_TO_M;
               const anchorZM = anchor.anchorZCm * CM_TO_M;
               wallNormalVec.set(anchor.inwardX, 0, anchor.inwardZ);
               wallPointVec.set(
-                anchorXM + anchor.inwardX * 0.002,
+                anchorXM + anchor.inwardX * inwardOffsetM,
                 0,
-                anchorZM + anchor.inwardZ * 0.002,
+                anchorZM + anchor.inwardZ * inwardOffsetM,
               );
               dragPlane.setFromNormalAndCoplanarPoint(wallNormalVec, wallPointVec);
 
@@ -686,6 +745,16 @@ export function StudioViewport({
               const hitAxis =
                 (hitPoint.x - anchorXM) * anchor.rightX +
                 (hitPoint.z - anchorZM) * anchor.rightZ;
+              const spanM = anchor.spanCm * CM_TO_M;
+              const halfW = (opening ? opening.widthM : archData.widthCm * CM_TO_M) * 0.5;
+              const halfH = (opening ? opening.heightM : archData.heightCm * CM_TO_M) * 0.5;
+              const roomH = currentRoom.heightCm * CM_TO_M;
+              const minAxisM = opening
+                ? opening.minCenterS - spanM * 0.5
+                : -Math.max(0, spanM * 0.5 - halfW - 0.04);
+              const maxAxisM = opening
+                ? opening.maxCenterS - spanM * 0.5
+                : Math.max(0, spanM * 0.5 - halfW - 0.04);
 
               activeDrag = {
                 type: "architecture",
@@ -696,6 +765,11 @@ export function StudioViewport({
                 wall,
                 anchor,
                 group: targetGroup,
+                minAxisM,
+                maxAxisM,
+                minYM: opening ? halfH + 0.05 : Math.max(0.16, halfH + 0.06),
+                maxYM: Math.max(0.25, roomH - halfH - 0.04),
+                inwardOffsetM,
                 offsetAxis: currentAxis - hitAxis,
                 offsetY: targetGroup.position.y - hitPoint.y,
                 pointerId: e.pointerId,
@@ -744,55 +818,60 @@ export function StudioViewport({
         if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
 
         const currentRoom = roomRef.current;
-        const roomH = currentRoom.heightCm * CM_TO_M;
 
         if (
           activeDrag.type === "furniture" ||
           (activeDrag.type === "architecture" &&
             activeDrag.placement === "floor")
         ) {
-          const marginCm = activeDrag.type === "architecture" ? 14 : 26;
+          const wallClearanceCm = activeDrag.type === "architecture" ? 1 : 2;
           const rawXCm = (hitPoint.x + activeDrag.offsetX) / CM_TO_M;
           const rawZCm = (hitPoint.z + activeDrag.offsetZ) / CM_TO_M;
-          const floorPoly = getRoomFloorPolygonCm(currentRoom);
-          const clamped = clampPointToPolygonCm(
-            rawXCm,
-            rawZCm,
-            floorPoly,
-            marginCm,
+          const clamped = clampOrientedBoxToRoomCm(
+            {
+              xCm: rawXCm,
+              zCm: rawZCm,
+              widthCm: activeDrag.widthCm,
+              depthCm: activeDrag.depthCm,
+              rotationDeg: activeDrag.rotationDeg,
+            },
+            currentRoom,
+            wallClearanceCm,
+            { xCm: activeDrag.lastValidXCm, zCm: activeDrag.lastValidZCm },
           );
+          activeDrag.lastValidXCm = clamped.xCm;
+          activeDrag.lastValidZCm = clamped.zCm;
           activeDrag.group.position.x = clamped.xCm * CM_TO_M;
           activeDrag.group.position.z = clamped.zCm * CM_TO_M;
         } else {
           const { anchor } = activeDrag;
           const anchorXM = anchor.anchorXCm * CM_TO_M;
           const anchorZM = anchor.anchorZCm * CM_TO_M;
-          const wallHalfSpan = Math.max(
-            0.25,
-            anchor.spanCm * CM_TO_M * 0.5 - 0.18,
-          );
           const hitAxis =
             (hitPoint.x - anchorXM) * anchor.rightX +
             (hitPoint.z - anchorZM) * anchor.rightZ;
           const nextAxis = THREE.MathUtils.clamp(
             hitAxis + activeDrag.offsetAxis,
-            -wallHalfSpan,
-            wallHalfSpan,
+            activeDrag.minAxisM,
+            activeDrag.maxAxisM,
           );
 
           activeDrag.group.position.x =
-            anchorXM + anchor.rightX * nextAxis + anchor.inwardX * 0.002;
+            anchorXM +
+            anchor.rightX * nextAxis +
+            anchor.inwardX * activeDrag.inwardOffsetM;
           activeDrag.group.position.z =
-            anchorZM + anchor.rightZ * nextAxis + anchor.inwardZ * 0.002;
+            anchorZM +
+            anchor.rightZ * nextAxis +
+            anchor.inwardZ * activeDrag.inwardOffsetM;
 
           const lockY =
             activeDrag.type === "architecture" ? activeDrag.lockY : false;
           if (!lockY) {
-            const minY = activeDrag.type === "architecture" ? 0.22 : 0.55;
             const nextY = THREE.MathUtils.clamp(
               hitPoint.y + activeDrag.offsetY,
-              minY,
-              roomH - 0.2,
+              activeDrag.minYM,
+              activeDrag.maxYM,
             );
             activeDrag.group.position.y = nextY;
           }
@@ -1022,9 +1101,51 @@ export function StudioViewport({
     renderer.setClearColor(bgHex, 1);
 
     const rh = room.heightCm * CM_TO_M;
-    const wallT = 0.1;
+    const wallT = WALL_THICKNESS_M;
     const floorPolygon = getRoomFloorPolygonCm(room);
     const wallSegments = getRoomWallSegments(room);
+
+    // Precompute carved openings per wall segment for doors, windows, and french windows
+    const openingsByWallIndex = new Map<number, WallOpeningMetrics[]>();
+    for (const el of architecture) {
+      if (!isRecessedWallOpening(el)) continue;
+      const metrics = getWallOpeningMetrics(el, room, wallT);
+      if (!metrics) continue;
+      const list = openingsByWallIndex.get(metrics.segmentIndex) ?? [];
+      list.push(metrics);
+      openingsByWallIndex.set(metrics.segmentIndex, list);
+    }
+
+    // Helper: compute solid vertical sub-intervals of [0, maxH] after subtracting overlapping openings
+    const subtractVerticalHoles = (
+      maxH: number,
+      holes: Array<[number, number]>,
+    ): Array<[number, number]> => {
+      if (holes.length === 0) return [[0, maxH]];
+      const sorted = holes
+        .map(([a, b]): [number, number] => [Math.max(0, a), Math.min(maxH, b)])
+        .filter(([a, b]) => b - a > 0.005)
+        .sort((x, y) => x[0] - y[0]);
+      if (sorted.length === 0) return [[0, maxH]];
+      const merged: Array<[number, number]> = [sorted[0]];
+      for (let k = 1; k < sorted.length; k++) {
+        const prev = merged[merged.length - 1];
+        const curr = sorted[k];
+        if (curr[0] <= prev[1] + 0.002) {
+          prev[1] = Math.max(prev[1], curr[1]);
+        } else {
+          merged.push(curr);
+        }
+      }
+      const solids: Array<[number, number]> = [];
+      let cursor = 0;
+      for (const [h0, h1] of merged) {
+        if (h0 - cursor > 0.005) solids.push([cursor, h0]);
+        cursor = Math.max(cursor, h1);
+      }
+      if (maxH - cursor > 0.005) solids.push([cursor, maxH]);
+      return solids;
+    };
 
     // Extruded oak plank floor matching any rectangular, L-shaped, chamfered, or custom polygon
     const floorTex = createOakFloorTexture(room.floorTone, maxAnisotropy);
@@ -1190,22 +1311,133 @@ export function StudioViewport({
       const mx = (pA.x + pB.x) * 0.5;
       const mz = (pA.z + pB.z) * 0.5;
       const wallMat = wallMaterials[seg.colorWallId];
+      const segLenM = seg.lengthCm * CM_TO_M;
+      const segOpenings = openingsByWallIndex.get(seg.index) ?? [];
 
-      // Full-height mitered wall group
+      // Elementary horizontal strips along s ∈ [0, segLenM] so corner miters stay intact
+      // while doors & windows carve clean, watertight architectural openings through the wall.
+      const rawBreaks = [0, segLenM];
+      for (const op of segOpenings) {
+        rawBreaks.push(op.s0, op.s1);
+      }
+      rawBreaks.sort((a, b) => a - b);
+      const breaks: number[] = [];
+      for (const s of rawBreaks) {
+        if (breaks.length === 0 || s - breaks[breaks.length - 1] > 0.005) {
+          breaks.push(s);
+        }
+      }
+      if (breaks.length >= 2) {
+        breaks[0] = 0;
+        breaks[breaks.length - 1] = segLenM;
+      }
+
+      const innerPtAt = (s: number) =>
+        s <= 0.001
+          ? pA
+          : s >= segLenM - 0.001
+            ? pB
+            : { x: pA.x + seg.tx * s, z: pA.z + seg.tz * s };
+
+      const outerPtAt = (s: number) =>
+        s <= 0.001
+          ? qA
+          : s >= segLenM - 0.001
+            ? qB
+            : {
+                x: pA.x + seg.tx * s + seg.outwardX * wallT,
+                z: pA.z + seg.tz * s + seg.outwardZ * wallT,
+              };
+
+      const bbPtAt = (s: number) =>
+        s <= 0.001
+          ? iA
+          : s >= segLenM - 0.001
+            ? iB
+            : {
+                x: pA.x + seg.tx * s + seg.inwardX * bbD,
+                z: pA.z + seg.tz * s + seg.inwardZ * bbD,
+              };
+
+      // Full-height mitered wall group (perforated around doors/windows)
       const fullGroup = new THREE.Group();
-      const wallMesh = new THREE.Mesh(
-        createMiteredPrismGeometry([pA, pB, qB, qA], rh, 0),
-        wallMat,
-      );
-      wallMesh.receiveShadow = true;
-      fullGroup.add(wallMesh);
+      // Crisp 22 cm mitered architectural cutaway stub (also broken cleanly at doorways)
+      const cutawayGroup = new THREE.Group();
+      cutawayGroup.visible = false;
 
-      if (baseboardMat) {
-        const bbMesh = new THREE.Mesh(
-          createMiteredPrismGeometry([pA, iA, iB, pB], bbH, 0),
-          baseboardMat,
-        );
-        fullGroup.add(bbMesh);
+      for (let bIdx = 0; bIdx < breaks.length - 1; bIdx++) {
+        const sa = breaks[bIdx];
+        const sb = breaks[bIdx + 1];
+        if (sb - sa <= 0.005) continue;
+        const sMid = (sa + sb) * 0.5;
+
+        const stripWallQuad = [
+          innerPtAt(sa),
+          innerPtAt(sb),
+          outerPtAt(sb),
+          outerPtAt(sa),
+        ];
+        const stripBbQuad = [
+          innerPtAt(sa),
+          bbPtAt(sa),
+          bbPtAt(sb),
+          innerPtAt(sb),
+        ];
+
+        const activeHoles: Array<[number, number]> = [];
+        for (const op of segOpenings) {
+          if (sMid > op.s0 && sMid < op.s1) {
+            activeHoles.push([op.y0, op.y1]);
+          }
+        }
+
+        // Solid wall intervals for full wall height [0, rh]
+        const fullSolids = subtractVerticalHoles(rh, activeHoles);
+        for (const [y0, y1] of fullSolids) {
+          const wallPiece = new THREE.Mesh(
+            createMiteredPrismGeometry(stripWallQuad, y1 - y0, y0),
+            wallMat,
+          );
+          wallPiece.receiveShadow = true;
+          fullGroup.add(wallPiece);
+        }
+
+        // Baseboard only where no opening cuts through floor level [0, bbH]
+        if (baseboardMat) {
+          const bbSolids = subtractVerticalHoles(bbH, activeHoles);
+          for (const [y0, y1] of bbSolids) {
+            const bbPiece = new THREE.Mesh(
+              createMiteredPrismGeometry(stripBbQuad, y1 - y0, y0),
+              baseboardMat,
+            );
+            fullGroup.add(bbPiece);
+
+            const bbStubPiece = new THREE.Mesh(
+              createMiteredPrismGeometry(stripBbQuad, y1 - y0, y0),
+              baseboardMat,
+            );
+            cutawayGroup.add(bbStubPiece);
+          }
+        }
+
+        // Cutaway stub intervals for [0, cutH]
+        const cutSolids = subtractVerticalHoles(cutH, activeHoles);
+        for (const [y0, y1] of cutSolids) {
+          const stubPiece = new THREE.Mesh(
+            createMiteredPrismGeometry(stripWallQuad, y1 - y0, y0),
+            wallMat,
+          );
+          stubPiece.receiveShadow = true;
+          cutawayGroup.add(stubPiece);
+
+          if (Math.abs(y1 - cutH) < 0.005) {
+            const capPiece = new THREE.Mesh(
+              createMiteredPrismGeometry(stripWallQuad, 0.012, cutH),
+              cutCapMat,
+            );
+            cutawayGroup.add(capPiece);
+          }
+        }
       }
 
       // Architectural 145 cm eye-level museum guide line attached to active full wall
@@ -1236,30 +1468,6 @@ export function StudioViewport({
         fullGroup.add(line);
       }
 
-      // Crisp 22 cm mitered architectural cutaway stub shown when camera is behind this wall
-      const cutawayGroup = new THREE.Group();
-      cutawayGroup.visible = false;
-      const stubMesh = new THREE.Mesh(
-        createMiteredPrismGeometry([pA, pB, qB, qA], cutH, 0),
-        wallMat,
-      );
-      stubMesh.receiveShadow = true;
-      cutawayGroup.add(stubMesh);
-
-      const capMesh = new THREE.Mesh(
-        createMiteredPrismGeometry([pA, pB, qB, qA], 0.012, cutH),
-        cutCapMat,
-      );
-      cutawayGroup.add(capMesh);
-
-      if (baseboardMat) {
-        const bbStub = new THREE.Mesh(
-          createMiteredPrismGeometry([pA, iA, iB, pB], bbH, 0),
-          baseboardMat,
-        );
-        cutawayGroup.add(bbStub);
-      }
-
       // Visual 3D indicator on the active target wall when choosing where to place architecture
       if (
         typeof highlightedWallIndex === "number" &&
@@ -1270,8 +1478,7 @@ export function StudioViewport({
           transparent: true,
           opacity: 0.85,
         });
-        const segLenM = Math.max(0.05, seg.lengthCm * CM_TO_M);
-        const railGeo = new THREE.BoxGeometry(segLenM, 0.028, 0.014);
+        const railGeo = new THREE.BoxGeometry(Math.max(0.05, segLenM), 0.028, 0.014);
         const rotY = Math.atan2(seg.inwardX, seg.inwardZ);
 
         const fullRail = new THREE.Mesh(railGeo, railMat);
@@ -1325,7 +1532,7 @@ export function StudioViewport({
     };
 
     requestRender();
-  }, [room, activeWall, highlightedWallIndex, arMode]);
+  }, [room, architecture, activeWall, highlightedWallIndex, arMode]);
 
   // Rebuild furniture, wall frames & architectural elements whenever scene items or selection change
   useEffect(() => {

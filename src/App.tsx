@@ -38,6 +38,7 @@ import {
 } from "./components/StudioViewport";
 import { WallDesignerPanel } from "./components/WallDesignerPanel";
 import {
+  clampOrientedBoxToRoomCm,
   findOptimalFloorArchPlacement,
   findOptimalFurniturePlacementWithRelocations,
   findOptimalWallMountPlacement,
@@ -50,6 +51,8 @@ import {
   getRoomWallOptions,
   getShapeDisplayLabel,
   getWallMountAnchor,
+  getWallOpeningMetrics,
+  isRecessedWallOpening,
   resolveWallSegmentIndex,
 } from "./utils/roomGeometry";
 import {
@@ -627,6 +630,86 @@ export default function App() {
     [activeRoom.frames, activeRoom.architecture, activeRoom.room],
   );
 
+  const clampFurnitureItemToRoom = (
+    item: FurnitureItem,
+    room: RoomConfig,
+    previousValid?: { xCm: number; zCm: number },
+  ): FurnitureItem => {
+    const clamped = clampOrientedBoxToRoomCm(
+      {
+        xCm: item.xCm,
+        zCm: item.zCm,
+        widthCm: item.widthCm,
+        depthCm: item.depthCm,
+        rotationDeg: item.rotationDeg,
+      },
+      room,
+      2,
+      previousValid,
+    );
+    return {
+      ...item,
+      xCm: roundCmValue(clamped.xCm),
+      zCm: roundCmValue(clamped.zCm),
+    };
+  };
+
+  const clampArchitectureItemToRoom = (
+    item: ArchitecturalElement,
+    room: RoomConfig,
+    previousValid?: { xCm: number; zCm: number },
+  ): ArchitecturalElement => {
+    if (item.placement === "floor") {
+      const clamped = clampOrientedBoxToRoomCm(
+        {
+          xCm: item.xCm,
+          zCm: item.zCm,
+          widthCm: item.widthCm,
+          depthCm: item.depthCm,
+          rotationDeg: item.rotationDeg,
+        },
+        room,
+        1,
+        previousValid,
+      );
+      return {
+        ...item,
+        xCm: roundCmValue(clamped.xCm),
+        zCm: roundCmValue(clamped.zCm),
+      };
+    }
+
+    if (isRecessedWallOpening(item)) {
+      const metrics = getWallOpeningMetrics(item, room);
+      if (metrics) {
+        return {
+          ...item,
+          wallIndex: metrics.segmentIndex,
+          widthCm: roundCmValue(Math.min(item.widthCm, metrics.widthM * 100)),
+          heightCm: roundCmValue(Math.min(item.heightCm, metrics.heightM * 100)),
+          offsetXCm: roundCmValue(metrics.offsetXCm),
+          centerYCm: roundCmValue(metrics.centerYM * 100),
+        };
+      }
+    }
+
+    const anchor = getWallMountAnchor(
+      room,
+      item.wall ?? "north",
+      item.wallIndex,
+    );
+    const maxOffset = Math.max(0, anchor.spanCm * 0.5 - item.widthCm * 0.5 - 4);
+    const minY = Math.min(room.heightCm - 5, item.heightCm * 0.5 + 2);
+    const maxY = Math.max(minY, room.heightCm - item.heightCm * 0.5 - 2);
+    return {
+      ...item,
+      offsetXCm: roundCmValue(
+        Math.max(-maxOffset, Math.min(maxOffset, item.offsetXCm)),
+      ),
+      centerYCm: roundCmValue(Math.max(minY, Math.min(maxY, item.centerYCm))),
+    };
+  };
+
   const handleAddArchitecture = (template: ArchitecturalTemplate) => {
     const wallOptions = getRoomWallOptions(activeRoom.room);
     const targetWallOpt =
@@ -639,7 +722,7 @@ export default function App() {
           )
         : template.widthCm;
 
-    const newEl: ArchitecturalElement = {
+    const rawEl: ArchitecturalElement = {
       id: makeId("arch"),
       name: template.name,
       kind: template.kind,
@@ -663,6 +746,7 @@ export default function App() {
       rotationDeg: 0,
       colorHex: template.colorHex,
     };
+    const newEl = clampArchitectureItemToRoom(rawEl, activeRoom.room);
 
     updateActiveRoomProject((r) => ({
       ...r,
@@ -687,23 +771,49 @@ export default function App() {
     id: string,
     patch: Partial<ArchitecturalElement>,
   ) => {
+    const affectsSpatial =
+      patch.xCm !== undefined ||
+      patch.zCm !== undefined ||
+      patch.rotationDeg !== undefined ||
+      patch.widthCm !== undefined ||
+      patch.depthCm !== undefined ||
+      patch.heightCm !== undefined ||
+      patch.offsetXCm !== undefined ||
+      patch.centerYCm !== undefined ||
+      patch.wall !== undefined ||
+      patch.wallIndex !== undefined;
+
+    const isPureFloorMove =
+      (patch.xCm !== undefined || patch.zCm !== undefined) &&
+      patch.rotationDeg === undefined &&
+      patch.widthCm === undefined &&
+      patch.depthCm === undefined;
+
     updateActiveRoomProject((r) => ({
       ...r,
-      architecture: r.architecture.map((a) =>
-        a.id === id ? { ...a, ...patch } : a,
-      ),
+      architecture: r.architecture.map((a) => {
+        if (a.id !== id) return a;
+        const merged = { ...a, ...patch };
+        if (!affectsSpatial) return merged;
+        return clampArchitectureItemToRoom(
+          merged,
+          r.room,
+          isPureFloorMove ? { xCm: a.xCm, zCm: a.zCm } : undefined,
+        );
+      }),
     }));
   };
 
   const handleDuplicateArchitecture = (id: string) => {
     const src = activeRoom.architecture.find((a) => a.id === id);
     if (!src) return;
-    const copy: ArchitecturalElement = {
+    const rawCopy: ArchitecturalElement = {
       ...src,
       id: makeId("arch"),
       offsetXCm: src.placement === "wall" ? src.offsetXCm + 40 : src.offsetXCm,
       xCm: src.placement === "floor" ? src.xCm + 45 : src.xCm,
     };
+    const copy = clampArchitectureItemToRoom(rawCopy, activeRoom.room);
     updateActiveRoomProject((r) => ({
       ...r,
       architecture: [...r.architecture, copy],
@@ -926,22 +1036,25 @@ export default function App() {
       return;
     }
 
-    const newFurn: FurnitureItem = {
-      id: makeId("furn"),
-      name: item.name,
-      series: item.series,
-      retailer: "IKEA",
-      category: normalizeCategory(item.category),
-      widthCm: Math.max(30, Math.min(280, Math.round(item.widthCm))),
-      depthCm: Math.max(30, Math.min(220, Math.round(item.depthCm))),
-      heightCm: Math.max(2, Math.min(220, Math.round(item.heightCm))),
-      xCm: 0,
-      zCm: 30,
-      rotationDeg: 0,
-      colorHex: item.colorHex,
-      priceEur: item.priceEur,
-      productUrl: item.productUrl,
-    };
+    const newFurn = clampFurnitureItemToRoom(
+      {
+        id: makeId("furn"),
+        name: item.name,
+        series: item.series,
+        retailer: "IKEA",
+        category: normalizeCategory(item.category),
+        widthCm: Math.max(30, Math.min(280, Math.round(item.widthCm))),
+        depthCm: Math.max(30, Math.min(220, Math.round(item.depthCm))),
+        heightCm: Math.max(2, Math.min(220, Math.round(item.heightCm))),
+        xCm: 0,
+        zCm: 30,
+        rotationDeg: 0,
+        colorHex: item.colorHex,
+        priceEur: item.priceEur,
+        productUrl: item.productUrl,
+      },
+      activeRoom.room,
+    );
 
     updateActiveRoomProject((r) => ({
       ...r,
@@ -953,29 +1066,28 @@ export default function App() {
 
   const handleAddCatalogFurniture = (item: CatalogFurnitureProduct) => {
     const count = activeRoom.furniture.length;
-    const maxOffsetX = Math.max(20, Math.round(activeRoom.room.widthCm / 2 - item.widthCm / 2 - 20));
-    const maxOffsetZ = Math.max(20, Math.round(activeRoom.room.depthCm / 2 - item.depthCm / 2 - 20));
     const rawX = ((count % 5) - 2) * 35;
-    const rawZ = (Math.floor(count / 5) % 3 - 1) * 35;
-    const xCm = Math.max(-maxOffsetX, Math.min(maxOffsetX, rawX));
-    const zCm = Math.max(-maxOffsetZ, Math.min(maxOffsetZ, rawZ));
+    const rawZ = ((Math.floor(count / 5) % 3) - 1) * 35;
 
-    const newFurn: FurnitureItem = {
-      id: makeId("furn"),
-      name: item.name,
-      series: item.series,
-      retailer: item.retailer,
-      category: item.category,
-      widthCm: item.widthCm,
-      depthCm: item.depthCm,
-      heightCm: item.heightCm,
-      xCm,
-      zCm,
-      rotationDeg: 0,
-      colorHex: item.colorHex,
-      priceEur: item.priceEur,
-      productUrl: item.productUrl,
-    };
+    const newFurn = clampFurnitureItemToRoom(
+      {
+        id: makeId("furn"),
+        name: item.name,
+        series: item.series,
+        retailer: item.retailer,
+        category: item.category,
+        widthCm: item.widthCm,
+        depthCm: item.depthCm,
+        heightCm: item.heightCm,
+        xCm: rawX,
+        zCm: rawZ,
+        rotationDeg: 0,
+        colorHex: item.colorHex,
+        priceEur: item.priceEur,
+        productUrl: item.productUrl,
+      },
+      activeRoom.room,
+    );
 
     updateActiveRoomProject((r) => ({
       ...r,
@@ -1022,13 +1134,16 @@ export default function App() {
   const handleAddTemplateFurniture = (
     tpl: (typeof FURNITURE_TEMPLATES)[number],
   ) => {
-    const newItem: FurnitureItem = {
-      ...tpl,
-      id: makeId("furn"),
-      xCm: Math.round((Math.random() - 0.5) * 100),
-      zCm: Math.round((Math.random() - 0.5) * 80),
-      rotationDeg: 0,
-    };
+    const newItem = clampFurnitureItemToRoom(
+      {
+        ...tpl,
+        id: makeId("furn"),
+        xCm: Math.round((Math.random() - 0.5) * 100),
+        zCm: Math.round((Math.random() - 0.5) * 80),
+        rotationDeg: 0,
+      },
+      activeRoom.room,
+    );
     updateActiveRoomProject((r) => ({
       ...r,
       furniture: [...r.furniture, newItem],
@@ -1037,9 +1152,31 @@ export default function App() {
   };
 
   const handleUpdateFurniture = (id: string, patch: Partial<FurnitureItem>) => {
+    const affectsSpatial =
+      patch.xCm !== undefined ||
+      patch.zCm !== undefined ||
+      patch.rotationDeg !== undefined ||
+      patch.widthCm !== undefined ||
+      patch.depthCm !== undefined;
+
+    const isPureMove =
+      (patch.xCm !== undefined || patch.zCm !== undefined) &&
+      patch.rotationDeg === undefined &&
+      patch.widthCm === undefined &&
+      patch.depthCm === undefined;
+
     updateActiveRoomProject((r) => ({
       ...r,
-      furniture: r.furniture.map((f) => (f.id === id ? { ...f, ...patch } : f)),
+      furniture: r.furniture.map((f) => {
+        if (f.id !== id) return f;
+        const merged = { ...f, ...patch };
+        if (!affectsSpatial) return merged;
+        return clampFurnitureItemToRoom(
+          merged,
+          r.room,
+          isPureMove ? { xCm: f.xCm, zCm: f.zCm } : undefined,
+        );
+      }),
     }));
   };
 
@@ -1105,7 +1242,31 @@ export default function App() {
   };
 
   const updateRoomConfig = (patch: Partial<RoomConfig>) => {
-    updateActiveRoomProject((r) => ({ ...r, room: { ...r.room, ...patch } }));
+    const affectsGeometry =
+      patch.widthCm !== undefined ||
+      patch.depthCm !== undefined ||
+      patch.heightCm !== undefined ||
+      patch.shapeType !== undefined ||
+      patch.cutoutWidthCm !== undefined ||
+      patch.cutoutDepthCm !== undefined ||
+      patch.customPolygonCm !== undefined;
+
+    updateActiveRoomProject((r) => {
+      const nextRoom: RoomConfig = { ...r.room, ...patch };
+      if (!affectsGeometry) {
+        return { ...r, room: nextRoom };
+      }
+      return {
+        ...r,
+        room: nextRoom,
+        furniture: r.furniture.map((f) =>
+          clampFurnitureItemToRoom(f, nextRoom),
+        ),
+        architecture: r.architecture.map((a) =>
+          clampArchitectureItemToRoom(a, nextRoom),
+        ),
+      };
+    });
   };
 
   const compactCatalogSummary = useMemo(
