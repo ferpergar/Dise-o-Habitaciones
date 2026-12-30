@@ -2352,14 +2352,14 @@ export default function App() {
                 : "max-h-[45dvh] md:max-h-none"
             } overflow-y-auto overscroll-contain`}
           >
-            {/* Compact Multi-Room Selector Bar (1 slim swipeable line on mobile) */}
-            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#ece7de]">
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar w-full sm:w-auto">
+            {/* Compact Multi-Room Selector Bar (wraps cleanly so every control stays visible) */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-1.5 border-b border-[#ece7de]">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <select
                   aria-label="Seleccionar habitación"
                   value={activeRoom.id}
                   onChange={(e) => handleSwitchRoom(e.target.value)}
-                  className="bg-white border border-[#d6d0c4] px-2 py-1.5 md:py-0.5 text-xs font-medium text-[#1c1b18] max-w-[165px] sm:max-w-none truncate shrink-0 cursor-pointer"
+                  className="bg-white border border-[#d6d0c4] px-2 py-1.5 md:py-0.5 text-xs font-medium text-[#1c1b18] max-w-[190px] sm:max-w-[215px] truncate shrink-0 cursor-pointer"
                 >
                   {workspace.rooms.map((r) => {
                     const shapeTag =
@@ -2443,8 +2443,8 @@ export default function App() {
                 </button>
               </div>
 
-              <span className="text-[11px] text-[#756e62] hidden md:inline shrink-0">
-                Arrastra muebles, cuadros o elementos con el ratón
+              <span className="text-[11px] text-[#756e62] hidden lg:inline shrink-0">
+                Arrastra elementos para mover
               </span>
             </div>
 
