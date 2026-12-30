@@ -30,7 +30,10 @@ import {
 } from "../utils/roomGeometry";
 import {
   clampOrientedBoxToRoomCm,
+  getDoorSwingZone,
   getFloorArchObstacles,
+  obbIntersectsDoorSwing,
+  type DoorSwingZone,
   type OrientedBox2D,
 } from "../utils/aiLayoutSolver";
 
@@ -68,6 +71,131 @@ type WallCutawayEntry = {
   wallId: WallId;
   wallIndex: number;
 };
+
+type DoorSwingVisualEntry = {
+  doorId: string;
+  element: ArchitecturalElement;
+  group: THREE.Group;
+  fillMat: THREE.MeshBasicMaterial;
+  arcMat: THREE.LineBasicMaterial;
+  leafMat: THREE.LineBasicMaterial;
+  zone: DoorSwingZone;
+};
+
+function buildDoorSwingVisual(
+  el: ArchitecturalElement,
+  room: RoomConfig,
+): DoorSwingVisualEntry | null {
+  const zone = getDoorSwingZone(el, room);
+  if (!zone) return null;
+
+  const group = new THREE.Group();
+  const radiusM = zone.radiusCm * CM_TO_M;
+  const hingeLocalX = -radiusM * 0.5;
+  const yFill = 0.008;
+  const yLine = 0.011;
+  const segments = 28;
+
+  // Quarter-circle swing shadow fan on the floor (upward +Y normal)
+  const positions = new Float32Array((segments + 2) * 3);
+  const normals = new Float32Array((segments + 2) * 3);
+  positions[0] = hingeLocalX;
+  positions[1] = yFill;
+  positions[2] = 0;
+  normals[1] = 1;
+
+  const arcPoints: THREE.Vector3[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const t = (i / segments) * (Math.PI * 0.5);
+    const lx = hingeLocalX + Math.cos(t) * radiusM;
+    const lz = Math.sin(t) * radiusM;
+    const idx = (i + 1) * 3;
+    positions[idx] = lx;
+    positions[idx + 1] = yFill;
+    positions[idx + 2] = lz;
+    normals[idx + 1] = 1;
+    arcPoints.push(new THREE.Vector3(lx, yLine, lz));
+  }
+
+  const indices: number[] = [];
+  for (let i = 0; i < segments; i++) {
+    indices.push(0, i + 2, i + 1);
+  }
+
+  const fanGeo = new THREE.BufferGeometry();
+  fanGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  fanGeo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  fanGeo.setIndex(indices);
+
+  const fillMat = new THREE.MeshBasicMaterial({
+    color: 0x3b3832,
+    transparent: true,
+    opacity: 0.14,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const fanMesh = new THREE.Mesh(fanGeo, fillMat);
+  fanMesh.renderOrder = 2;
+  fanMesh.raycast = () => {};
+  group.add(fanMesh);
+
+  // Outer quarter-circle swing arc
+  const arcMat = new THREE.LineBasicMaterial({
+    color: 0x5d574e,
+    transparent: true,
+    opacity: 0.58,
+  });
+  const arcLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(arcPoints),
+    arcMat,
+  );
+  arcLine.renderOrder = 3;
+  arcLine.raycast = () => {};
+  group.add(arcLine);
+
+  // 90-degree open leaf edge + threshold reference line from hinge
+  const leafMat = new THREE.LineBasicMaterial({
+    color: 0x5d574e,
+    transparent: true,
+    opacity: 0.48,
+  });
+  const radialLines = new THREE.LineSegments(
+    new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(hingeLocalX, yLine, 0),
+      new THREE.Vector3(hingeLocalX, yLine, radiusM),
+      new THREE.Vector3(hingeLocalX, yLine, 0),
+      new THREE.Vector3(hingeLocalX + radiusM, yLine, 0),
+    ]),
+    leafMat,
+  );
+  radialLines.renderOrder = 3;
+  radialLines.raycast = () => {};
+  group.add(radialLines);
+
+  // Subtle hinge pivot marker on the floor
+  const pivotMesh = new THREE.Mesh(new THREE.CircleGeometry(0.022, 12), fillMat);
+  pivotMesh.rotation.x = -Math.PI * 0.5;
+  pivotMesh.position.set(hingeLocalX, yLine + 0.001, 0);
+  pivotMesh.renderOrder = 3;
+  pivotMesh.raycast = () => {};
+  group.add(pivotMesh);
+
+  group.position.set(zone.centerXCm * CM_TO_M, 0, zone.centerZCm * CM_TO_M);
+  group.rotation.y = zone.rotY;
+
+  return {
+    doorId: el.id,
+    element: el,
+    group,
+    fillMat,
+    arcMat,
+    leafMat,
+    zone,
+  };
+}
 
 function isObjectTreeVisible(obj: THREE.Object3D): boolean {
   let curr: THREE.Object3D | null = obj;
@@ -166,6 +294,8 @@ export function StudioViewport({
     maxSpanM: 4.6,
   });
 
+  const doorSwingsRef = useRef<DoorSwingVisualEntry[]>([]);
+
   const [webglError, setWebglError] = useState<string | null>(null);
 
   const sceneRefs = useRef<{
@@ -174,6 +304,7 @@ export function StudioViewport({
     renderer: THREE.WebGLRenderer;
     controls: OrbitControls;
     roomGroup: THREE.Group;
+    doorSwingGroup: THREE.Group;
     entitiesGroup: THREE.Group;
     hemiLight: THREE.HemisphereLight;
     keyLight: THREE.DirectionalLight;
@@ -182,6 +313,10 @@ export function StudioViewport({
     maxAnisotropy: number;
     requestRender: () => void;
     setCameraGoal: (pos: THREE.Vector3, target: THREE.Vector3) => void;
+    syncDoorSwingConflicts: (
+      liveFurnitureMove?: { id: string; xCm: number; zCm: number },
+      liveDoorMove?: { id: string; offsetXCm: number },
+    ) => void;
   } | null>(null);
 
   // Initialize WebGL scene once
@@ -260,9 +395,110 @@ export function StudioViewport({
     scene.add(fillLight);
 
     const roomGroup = new THREE.Group();
+    const doorSwingGroup = new THREE.Group();
     const entitiesGroup = new THREE.Group();
     scene.add(roomGroup);
+    scene.add(doorSwingGroup);
     scene.add(entitiesGroup);
+
+    const syncDoorSwingConflicts = (
+      liveFurnitureMove?: { id: string; xCm: number; zCm: number },
+      liveDoorMove?: { id: string; offsetXCm: number },
+    ) => {
+      const swings = doorSwingsRef.current;
+      const furnList = furnitureRef.current;
+      const archList = architectureRef.current;
+      const currentRoom = roomRef.current;
+
+      if (liveDoorMove) {
+        for (let i = 0; i < swings.length; i++) {
+          const entry = swings[i];
+          if (entry.doorId !== liveDoorMove.id) continue;
+          const nextZone = getDoorSwingZone(
+            entry.element,
+            currentRoom,
+            liveDoorMove.offsetXCm,
+          );
+          if (nextZone) {
+            entry.zone = nextZone;
+            entry.group.position.set(
+              nextZone.centerXCm * CM_TO_M,
+              0,
+              nextZone.centerZCm * CM_TO_M,
+            );
+            entry.group.rotation.y = nextZone.rotY;
+          }
+        }
+      }
+
+      const conflictingFurnitureIds = new Set<string>();
+      const floorArchObstacles = getFloorArchObstacles(archList);
+
+      for (let i = 0; i < swings.length; i++) {
+        const entry = swings[i];
+        let blocked = false;
+
+        for (let j = 0; j < furnList.length; j++) {
+          const f = furnList[j];
+          if (f.category === "rug") continue;
+          const xCm =
+            liveFurnitureMove && liveFurnitureMove.id === f.id
+              ? liveFurnitureMove.xCm
+              : f.xCm;
+          const zCm =
+            liveFurnitureMove && liveFurnitureMove.id === f.id
+              ? liveFurnitureMove.zCm
+              : f.zCm;
+          const box: OrientedBox2D = {
+            xCm,
+            zCm,
+            widthCm: f.widthCm,
+            depthCm: f.depthCm,
+            rotationDeg: f.rotationDeg,
+          };
+          if (obbIntersectsDoorSwing(box, entry.zone, 1.0)) {
+            blocked = true;
+            conflictingFurnitureIds.add(f.id);
+          }
+        }
+
+        if (!blocked) {
+          for (let k = 0; k < floorArchObstacles.length; k++) {
+            if (obbIntersectsDoorSwing(floorArchObstacles[k], entry.zone, 1.0)) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+
+        if (blocked) {
+          entry.fillMat.color.setHex(0xdc2626);
+          entry.fillMat.opacity = 0.28;
+          entry.arcMat.color.setHex(0xb91c1c);
+          entry.arcMat.opacity = 0.94;
+          entry.leafMat.color.setHex(0xb91c1c);
+          entry.leafMat.opacity = 0.85;
+        } else {
+          entry.fillMat.color.setHex(0x3b3832);
+          entry.fillMat.opacity = 0.14;
+          entry.arcMat.color.setHex(0x5d574e);
+          entry.arcMat.opacity = 0.58;
+          entry.leafMat.color.setHex(0x5d574e);
+          entry.leafMat.opacity = 0.48;
+        }
+      }
+
+      for (let i = 0; i < entitiesGroup.children.length; i++) {
+        const child = entitiesGroup.children[i];
+        if (child.userData?.entityType !== "furniture") continue;
+        const overlay = child.getObjectByName("__doorConflictOverlay");
+        if (overlay) {
+          overlay.visible = conflictingFurnitureIds.has(
+            child.userData.entityId as string,
+          );
+        }
+      }
+    };
 
     // Smooth camera preset transition state
     let goalPos: THREE.Vector3 | null = null;
@@ -869,6 +1105,15 @@ export function StudioViewport({
           activeDrag.lastValidZCm = clamped.zCm;
           activeDrag.group.position.x = clamped.xCm * CM_TO_M;
           activeDrag.group.position.z = clamped.zCm * CM_TO_M;
+          if (activeDrag.type === "furniture") {
+            syncDoorSwingConflicts({
+              id: activeDrag.id,
+              xCm: clamped.xCm,
+              zCm: clamped.zCm,
+            });
+          } else {
+            syncDoorSwingConflicts();
+          }
         } else {
           const { anchor } = activeDrag;
           const anchorXM = anchor.anchorXCm * CM_TO_M;
@@ -900,6 +1145,12 @@ export function StudioViewport({
               activeDrag.maxYM,
             );
             activeDrag.group.position.y = nextY;
+          }
+          if (activeDrag.type === "architecture") {
+            syncDoorSwingConflicts(undefined, {
+              id: activeDrag.id,
+              offsetXCm: nextAxis / CM_TO_M,
+            });
           }
         }
 
@@ -1014,6 +1265,7 @@ export function StudioViewport({
       renderer,
       controls,
       roomGroup,
+      doorSwingGroup,
       entitiesGroup,
       hemiLight,
       keyLight,
@@ -1022,6 +1274,7 @@ export function StudioViewport({
       maxAnisotropy,
       requestRender,
       setCameraGoal,
+      syncDoorSwingConflicts,
     };
 
     if (!isSoftwareGl) {
@@ -1050,7 +1303,9 @@ export function StudioViewport({
         onContextRestored,
       );
       disposeObjectTree(roomGroup);
+      disposeObjectTree(doorSwingGroup);
       disposeObjectTree(entitiesGroup);
+      doorSwingsRef.current = [];
       envRT.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -1565,9 +1820,18 @@ export function StudioViewport({
     const ctx = sceneRefs.current;
     if (!ctx) return;
 
-    const { entitiesGroup, maxAnisotropy, requestRender } = ctx;
+    const {
+      doorSwingGroup,
+      entitiesGroup,
+      maxAnisotropy,
+      requestRender,
+      syncDoorSwingConflicts,
+    } = ctx;
     disposeObjectTree(entitiesGroup);
     entitiesGroup.clear();
+    disposeObjectTree(doorSwingGroup);
+    doorSwingGroup.clear();
+    const nextDoorSwings: DoorSwingVisualEntry[] = [];
 
     for (const item of furniture) {
       const isSel =
@@ -1587,8 +1851,17 @@ export function StudioViewport({
       const isSel =
         selectedEntity?.type === "architecture" && selectedEntity.id === el.id;
       entitiesGroup.add(buildArchitectureGroup(el, room, isSel));
+      if (el.placement === "wall" && el.kind === "door") {
+        const swingVisual = buildDoorSwingVisual(el, room);
+        if (swingVisual) {
+          doorSwingGroup.add(swingVisual.group);
+          nextDoorSwings.push(swingVisual);
+        }
+      }
     }
 
+    doorSwingsRef.current = nextDoorSwings;
+    syncDoorSwingConflicts();
     requestRender();
   }, [furniture, frames, architecture, room, selectedEntity]);
 

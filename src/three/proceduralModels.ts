@@ -1402,6 +1402,13 @@ export function buildFurnitureGroup(
     }
   }
 
+  // Mark physical furniture meshes for raycasting BEFORE adding non-interactive overlays
+  group.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      child.userData = { entityType: "furniture", entityId: item.id };
+    }
+  });
+
   // Subtle floor selection frame
   if (isSelected) {
     const ringGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(w + 0.08, 0.02, d + 0.08));
@@ -1413,12 +1420,57 @@ export function buildFurnitureGroup(
     group.add(ring);
   }
 
-  // Mark all meshes for raycasting
-  group.traverse((child) => {
-    if ((child as THREE.Mesh).isMesh) {
-      child.userData = { entityType: "furniture", entityId: item.id };
-    }
-  });
+  // Toggleable red warning highlight when placed inside a door's opening swing range
+  if (item.category !== "rug") {
+    const conflictOverlay = new THREE.Group();
+    conflictOverlay.name = "__doorConflictOverlay";
+    conflictOverlay.visible = false;
+
+    const tintH = Math.max(0.14, h);
+    const tintBox = new THREE.Mesh(
+      new THREE.BoxGeometry(w + 0.018, tintH + 0.014, d + 0.018),
+      new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+      }),
+    );
+    tintBox.position.y = tintH * 0.5 + 0.005;
+    tintBox.renderOrder = 6;
+    tintBox.raycast = () => {};
+    conflictOverlay.add(tintBox);
+
+    const cage = new THREE.LineSegments(
+      new THREE.EdgesGeometry(
+        new THREE.BoxGeometry(w + 0.032, tintH + 0.024, d + 0.032),
+      ),
+      new THREE.LineBasicMaterial({
+        color: 0xdc2626,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    );
+    cage.position.y = tintH * 0.5 + 0.005;
+    cage.renderOrder = 7;
+    cage.raycast = () => {};
+    conflictOverlay.add(cage);
+
+    const floorAlert = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(w + 0.06, 0.012, d + 0.06)),
+      new THREE.LineBasicMaterial({
+        color: 0xb91c1c,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    );
+    floorAlert.position.y = 0.018;
+    floorAlert.renderOrder = 7;
+    floorAlert.raycast = () => {};
+    conflictOverlay.add(floorAlert);
+
+    group.add(conflictOverlay);
+  }
 
   group.position.set(item.xCm * CM_TO_M, 0, item.zCm * CM_TO_M);
   group.rotation.y = THREE.MathUtils.degToRad(item.rotationDeg);

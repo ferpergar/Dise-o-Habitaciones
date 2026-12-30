@@ -999,11 +999,353 @@ async function runGeminiInteractionWithRetry(
   throw lastError;
 }
 
+const VALID_ROOM_SHAPES = new Set([
+  "rectangle",
+  "l-ne",
+  "l-nw",
+  "l-se",
+  "l-sw",
+  "chamfer-ne",
+  "chamfer-nw",
+  "alcove",
+  "custom",
+]);
+
+const ALLOWED_ROOM_MEDIA_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+]);
+
+function sanitizeRoomMediaFile(raw: unknown): {
+  mimeType: string;
+  data: string;
+  name: string;
+  byteLength: number;
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const mimeType =
+    typeof obj.mimeType === "string" ? obj.mimeType.trim().toLowerCase() : "";
+  if (!ALLOWED_ROOM_MEDIA_MIMES.has(mimeType)) return null;
+
+  const rawData = typeof obj.data === "string" ? obj.data.trim() : "";
+  // Strip optional data URI prefix if present, then strictly validate base64 characters
+  const base64 = rawData.replace(/^data:[a-z0-9/+.-]+;base64,/i, "").replace(/\s+/g, "");
+  if (!base64 || base64.length < 32 || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
+    return null;
+  }
+
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const byteLength = Math.floor((base64.length * 3) / 4) - padding;
+  if (byteLength <= 0 || byteLength > 8 * 1024 * 1024) {
+    return null;
+  }
+
+  const name =
+    typeof obj.name === "string"
+      ? obj.name.replace(/[\r\n\t]/g, " ").trim().slice(0, 80)
+      : "archivo";
+
+  return { mimeType, data: base64, name, byteLength };
+}
+
+function sanitizeExtractedRoomPayload(
+  parsed: Record<string, unknown>,
+  options: { preferredName?: string; includeFurniture: boolean },
+) {
+  const rawRoom =
+    parsed.room && typeof parsed.room === "object"
+      ? (parsed.room as Record<string, unknown>)
+      : parsed;
+
+  const widthCm = clampInt(rawRoom.widthCm, 160, 1100, 420);
+  const depthCm = clampInt(rawRoom.depthCm, 160, 1100, 340);
+  const heightCm = clampInt(rawRoom.heightCm, 200, 420, 260);
+
+  let shapeType =
+    typeof rawRoom.shapeType === "string" && VALID_ROOM_SHAPES.has(rawRoom.shapeType)
+      ? rawRoom.shapeType
+      : "rectangle";
+
+  let cutoutWidthCm: number | undefined;
+  let cutoutDepthCm: number | undefined;
+  if (
+    shapeType !== "rectangle" &&
+    shapeType !== "custom"
+  ) {
+    const maxCutW = Math.max(60, Math.round(widthCm * 0.58));
+    const maxCutD = Math.max(60, Math.round(depthCm * 0.58));
+    cutoutWidthCm = clampInt(rawRoom.cutoutWidthCm, 50, maxCutW, Math.round(widthCm * 0.34));
+    cutoutDepthCm = clampInt(rawRoom.cutoutDepthCm, 50, maxCutD, Math.round(depthCm * 0.34));
+  }
+
+  let customPolygonCm: Array<{ xCm: number; zCm: number }> | undefined;
+  if (shapeType === "custom" && Array.isArray(rawRoom.customPolygonCm)) {
+    const pts: Array<{ xCm: number; zCm: number }> = [];
+    for (const pt of rawRoom.customPolygonCm.slice(0, 20)) {
+      if (!pt || typeof pt !== "object") continue;
+      const p = pt as Record<string, unknown>;
+      const x = Number(p.xCm);
+      const z = Number(p.zCm);
+      if (!Number.isFinite(x) || !Number.isFinite(z)) continue;
+      pts.push({
+        xCm: Math.round(Math.max(-600, Math.min(600, x))),
+        zCm: Math.round(Math.max(-600, Math.min(600, z))),
+      });
+    }
+    if (pts.length >= 3) {
+      // Center around (0, 0) and ensure clockwise winding in XZ
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of pts) {
+        if (p.xCm < minX) minX = p.xCm;
+        if (p.xCm > maxX) maxX = p.xCm;
+        if (p.zCm < minZ) minZ = p.zCm;
+        if (p.zCm > maxZ) maxZ = p.zCm;
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+      const centered = pts.map((p) => ({
+        xCm: Math.round(p.xCm - cx),
+        zCm: Math.round(p.zCm - cz),
+      }));
+      let area2 = 0;
+      for (let i = 0; i < centered.length; i++) {
+        const a = centered[i];
+        const b = centered[(i + 1) % centered.length];
+        area2 += a.xCm * b.zCm - b.xCm * a.zCm;
+      }
+      if (Math.abs(area2) >= 20000) {
+        // Positive shoelace area in XZ (x right, z down) is clockwise
+        customPolygonCm = area2 < 0 ? centered.reverse() : centered;
+      } else {
+        shapeType = "rectangle";
+      }
+    } else {
+      shapeType = "rectangle";
+    }
+  } else if (shapeType === "custom") {
+    shapeType = "rectangle";
+  }
+
+  const rawWallColors =
+    rawRoom.wallColors && typeof rawRoom.wallColors === "object"
+      ? (rawRoom.wallColors as Record<string, unknown>)
+      : {};
+  const defaultWallColor = sanitizeHexColor(rawWallColors.north, "#f2efe9");
+  const wallColors = {
+    north: sanitizeHexColor(rawWallColors.north, defaultWallColor),
+    south: sanitizeHexColor(rawWallColors.south, defaultWallColor),
+    west: sanitizeHexColor(rawWallColors.west, defaultWallColor),
+    east: sanitizeHexColor(rawWallColors.east, defaultWallColor),
+  };
+
+  const floorTone =
+    typeof rawRoom.floorTone === "string" && VALID_FLOOR_TONES.has(rawRoom.floorTone)
+      ? rawRoom.floorTone
+      : "oak-natural";
+
+  const baseboardStyle =
+    rawRoom.baseboardStyle === "oak" || rawRoom.baseboardStyle === "none"
+      ? rawRoom.baseboardStyle
+      : "white";
+
+  const room = {
+    widthCm,
+    depthCm,
+    heightCm,
+    shapeType,
+    ...(cutoutWidthCm !== undefined ? { cutoutWidthCm } : {}),
+    ...(cutoutDepthCm !== undefined ? { cutoutDepthCm } : {}),
+    ...(customPolygonCm ? { customPolygonCm } : {}),
+    wallColors,
+    floorTone,
+    baseboardStyle,
+    lightingPreset: "day",
+    wallVisibilityMode: "auto",
+  };
+
+  const architecture: Array<Record<string, unknown>> = [];
+  const rawArchList = Array.isArray(parsed.architecture) ? parsed.architecture : [];
+  for (let i = 0; i < Math.min(24, rawArchList.length); i++) {
+    const item = rawArchList[i];
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const kind =
+      typeof raw.kind === "string" && VALID_ARCH_KINDS.has(raw.kind)
+        ? raw.kind
+        : null;
+    if (!kind) continue;
+
+    const isFloor =
+      kind === "column" || kind === "round-column" || kind === "partition";
+    const defaultDims: Record<
+      string,
+      { w: number; d: number; h: number; y: number; color: string; label: string }
+    > = {
+      window: { w: 130, d: 10, h: 125, y: 145, color: "#f6f5f0", label: "Ventana" },
+      "french-window": {
+        w: 160,
+        d: 10,
+        h: 215,
+        y: 108,
+        color: "#f6f5f0",
+        label: "Balconera",
+      },
+      door: { w: 82, d: 10, h: 205, y: 103, color: "#f3f1ec", label: "Puerta de paso" },
+      radiator: { w: 100, d: 11, h: 60, y: 46, color: "#f5f4f0", label: "Radiador" },
+      outlet: { w: 14, d: 2, h: 8, y: 32, color: "#f5f4f0", label: "Enchufe" },
+      column: { w: 35, d: 35, h: heightCm, y: Math.round(heightCm / 2), color: "#ebe7df", label: "Columna" },
+      "round-column": {
+        w: 36,
+        d: 36,
+        h: heightCm,
+        y: Math.round(heightCm / 2),
+        color: "#ebe7df",
+        label: "Columna redonda",
+      },
+      partition: { w: 120, d: 12, h: Math.min(240, heightCm), y: 120, color: "#ebe7df", label: "Tabique" },
+    };
+    const def = defaultDims[kind];
+
+    const archW = clampInt(raw.widthCm, kind === "outlet" ? 8 : 20, 400, def.w);
+    const archD =
+      kind === "round-column"
+        ? archW
+        : clampInt(raw.depthCm, 2, 180, def.d);
+    const archH =
+      kind === "column" || kind === "round-column"
+        ? heightCm
+        : clampInt(raw.heightCm, kind === "outlet" ? 8 : 30, heightCm, def.h);
+    const wall =
+      !isFloor
+        ? typeof raw.wall === "string" && VALID_WALL_IDS.has(raw.wall)
+          ? raw.wall
+          : "north"
+        : undefined;
+    const centerYCm =
+      kind === "door" || kind === "french-window"
+        ? Math.round(archH / 2)
+        : clampInt(raw.centerYCm, 15, heightCm - 15, def.y);
+
+    const el: Record<string, unknown> = {
+      id: `media-arch-${i + 1}`,
+      name:
+        typeof raw.name === "string" && raw.name.trim()
+          ? raw.name.trim().slice(0, 60)
+          : def.label,
+      kind,
+      placement: isFloor ? "floor" : "wall",
+      ...(wall ? { wall } : {}),
+      widthCm: archW,
+      depthCm: archD,
+      heightCm: archH,
+      offsetXCm: isFloor ? 0 : clampInt(raw.offsetXCm, -480, 480, 0),
+      centerYCm,
+      xCm: isFloor ? clampInt(raw.xCm, -500, 500, 0) : 0,
+      zCm: isFloor ? clampInt(raw.zCm, -500, 500, 0) : 0,
+      rotationDeg: isFloor ? clampInt(raw.rotationDeg, -360, 360, 0) : 0,
+      colorHex: sanitizeHexColor(raw.colorHex, def.color),
+    };
+    if (
+      !isFloor &&
+      typeof raw.wallIndex === "number" &&
+      Number.isFinite(raw.wallIndex)
+    ) {
+      el.wallIndex = clampInt(raw.wallIndex, 0, 19, 0);
+    }
+    architecture.push(el);
+  }
+
+  const furniture: Array<Record<string, unknown>> = [];
+  const rawFurnList =
+    options.includeFurniture && Array.isArray(parsed.furniture)
+      ? parsed.furniture
+      : [];
+  for (let i = 0; i < Math.min(18, rawFurnList.length); i++) {
+    const item = rawFurnList[i];
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const category =
+      typeof raw.category === "string" && VALID_FURNITURE_CATEGORIES.has(raw.category)
+        ? raw.category
+        : "sideboard";
+    const name =
+      typeof raw.name === "string" && raw.name.trim()
+        ? raw.name.trim().slice(0, 80)
+        : "Mueble detectado";
+    furniture.push({
+      id: `media-furn-${i + 1}`,
+      name,
+      series:
+        typeof raw.series === "string" && raw.series.trim()
+          ? raw.series.trim().slice(0, 40)
+          : "Plano",
+      retailer: "Estudio",
+      category,
+      widthCm: clampInt(raw.widthCm, 25, 320, 120),
+      depthCm: clampInt(raw.depthCm, 20, 260, 60),
+      heightCm: clampInt(raw.heightCm, 2, 240, category === "rug" ? 2 : 75),
+      xCm: clampInt(raw.xCm, -500, 500, 0),
+      zCm: clampInt(raw.zCm, -500, 500, 0),
+      rotationDeg: clampInt(raw.rotationDeg, -360, 360, 0),
+      colorHex: sanitizeHexColor(raw.colorHex, "#d5cbbd"),
+      priceEur: clampInt(raw.priceEur, 0, 5000, 0),
+    });
+  }
+
+  const extractedName =
+    typeof parsed.name === "string" && parsed.name.trim()
+      ? parsed.name.trim().slice(0, 60)
+      : "Habitación importada";
+
+  const confidence =
+    parsed.confidence === "high" ||
+    parsed.confidence === "medium" ||
+    parsed.confidence === "low"
+      ? parsed.confidence
+      : "medium";
+
+  const sourceType =
+    parsed.sourceType === "floorplan" ||
+    parsed.sourceType === "photos" ||
+    parsed.sourceType === "mixed"
+      ? parsed.sourceType
+      : "mixed";
+
+  const notes =
+    typeof parsed.notes === "string" && parsed.notes.trim()
+      ? parsed.notes.trim().slice(0, 420)
+      : "Estancia reconstruida a partir de los archivos subidos. Puedes ajustar medidas y elementos en el visor 3D.";
+
+  return {
+    name: options.preferredName?.trim().slice(0, 60) || extractedName,
+    confidence,
+    sourceType,
+    notes,
+    room,
+    architecture,
+    furniture,
+  };
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "1mb" }));
+  const jsonDefaultParser = express.json({ limit: "1mb" });
+  const jsonMediaParser = express.json({ limit: "25mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/ai/room-from-media") {
+      jsonMediaParser(req, res, next);
+      return;
+    }
+    jsonDefaultParser(req, res, next);
+  });
 
   // Lightweight healthcheck endpoint for Docker / UGOS Pro
   app.get("/api/health", (_req, res) => {
@@ -2008,6 +2350,247 @@ ${catalogLines}`;
       res.status(502).json({
         error:
           "No se pudo conectar con el asistente de interiorismo IA en este momento.",
+      });
+    }
+  });
+
+  // Multimodal room reconstruction from uploaded photos and floor plans (PDF/JPG/PNG/WebP)
+  app.post("/api/ai/room-from-media", async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(503).json({
+        error:
+          "Falta la variable GEMINI_API_KEY en el servidor para analizar fotos y planos.",
+      });
+      return;
+    }
+
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const rawFiles = Array.isArray(body.files) ? body.files : [];
+    if (rawFiles.length === 0) {
+      res.status(400).json({
+        error: "Sube al menos una foto o plano (PDF, JPG, PNG o WebP).",
+      });
+      return;
+    }
+    if (rawFiles.length > 5) {
+      res.status(400).json({
+        error: "Puedes analizar hasta 5 archivos a la vez.",
+      });
+      return;
+    }
+
+    const files: Array<{
+      mimeType: string;
+      data: string;
+      name: string;
+      byteLength: number;
+    }> = [];
+    let totalBytes = 0;
+    for (const raw of rawFiles) {
+      const sanitized = sanitizeRoomMediaFile(raw);
+      if (!sanitized) {
+        res.status(400).json({
+          error:
+            "Formato o tamaño no válido. Usa PDF, JPG, PNG o WebP de hasta 8 MB por archivo.",
+        });
+        return;
+      }
+      totalBytes += sanitized.byteLength;
+      if (totalBytes > 18 * 1024 * 1024) {
+        res.status(400).json({
+          error: "El tamaño total de los archivos supera el límite de 18 MB.",
+        });
+        return;
+      }
+      files.push(sanitized);
+    }
+
+    const preferredName =
+      typeof body.roomName === "string" ? body.roomName.trim().slice(0, 60) : "";
+    const userNotes =
+      typeof body.notes === "string" ? body.notes.trim().slice(0, 500) : "";
+    const includeFurniture = body.includeFurniture !== false;
+
+    const systemInstruction = `Eres un arquitecto técnico y especialista en levantamiento de planos 3D para una app de diseño de interiores (Nordik Studio AR).
+Tu tarea es analizar cuidadosamente las fotos y/o planos (PDF, JPG, PNG, WebP) aportados por el usuario y reconstruir UNA habitación en 3D con la mayor precisión geométrica posible.
+
+SISTEMA DE COORDENADAS (MUY IMPORTANTE):
+- Planta XZ en centímetros, centrada en (0, 0):
+  - Pared "north": arriba en el plano (z = -depthCm/2).
+  - Pared "south": abajo en el plano (z = +depthCm/2).
+  - Pared "west": izquierda en el plano (x = -widthCm/2).
+  - Pared "east": derecha en el plano (x = +widthCm/2).
+- "offsetXCm" en elementos de pared (door, window, french-window, radiator, outlet) es el desplazamiento horizontal desde el CENTRO de esa pared, mirando la pared desde el interior de la habitación (positivo = derecha, negativo = izquierda).
+  - En north: +offsetXCm va hacia +X (este).
+  - En south: +offsetXCm va hacia -X (oeste).
+  - En east: +offsetXCm va hacia +Z (sur).
+  - En west: +offsetXCm va hacia -Z (norte).
+- "rotationDeg" de muebles: 0 = frontal mirando hacia +Z (sur), 180 = hacia -Z (norte), 90 = hacia +X (este), -90 = hacia -X (oeste).
+
+PRIORIDADES DE MEDIDA:
+1. Si hay un plano PDF o imagen con cotas numéricas (ej. "3,45 m", "420 cm", "12,5 m²"), lee esas cotas EXACTAS y conviértelas a centímetros. Si el plano muestra una vivienda completa con varias estancias y el usuario indica una concreta en sus notas, extrae esa estancia; si no indica cuál, extrae la estancia principal (salón o dormitorio más grande y detallado).
+2. Si solo hay fotografías sin plano, estima proporciones realistas usando referencias arquitectónicas estándar europeas (puerta 82×205 cm, cama doble 160×200 cm, sofá 200-220 cm, techo 255-265 cm) y deja constancia breve en "notes" de que son medidas estimadas.
+3. Si la planta es en L, chaflán o entrante, usa el "shapeType" adecuado ("rectangle"|"l-ne"|"l-nw"|"l-se"|"l-sw"|"chamfer-ne"|"chamfer-nw"|"alcove") con cutoutWidthCm y cutoutDepthCm, o "custom" con vértices "customPolygonCm" en sentido horario centrados en (0,0).
+4. Detecta puertas ("door"), ventanas ("window"), balconeras/puertas de terraza ("french-window"), radiadores ("radiator"), pilares/columnas ("column" o "round-column") y tabiques ("partition") con su posición real.
+5. ${
+      includeFurniture
+        ? 'Incluye en "furniture" los muebles principales visibles en las fotos/plano con medidas realistas en cm, posición (xCm, zCm) dentro de la planta sin solaparse con paredes ni columnas, y colorHex aproximado.'
+        : 'Devuelve "furniture": [] (el usuario ha pedido la habitación vacía sin muebles).'
+    }
+
+RESPONDE EXCLUSIVAMENTE EN JSON VÁLIDO con esta estructura exacta:
+{
+  "name": "string (ej. Salón comedor, Dormitorio principal)",
+  "confidence": "high" | "medium" | "low",
+  "sourceType": "floorplan" | "photos" | "mixed",
+  "notes": "string breve en español (máx. 2 frases) indicando si las medidas salen de cotas del plano o estimación visual y qué elementos clave se han detectado",
+  "room": {
+    "widthCm": number,
+    "depthCm": number,
+    "heightCm": number,
+    "shapeType": "rectangle" | "l-ne" | "l-nw" | "l-se" | "l-sw" | "chamfer-ne" | "chamfer-nw" | "alcove" | "custom",
+    "cutoutWidthCm": number (solo si l-*/chamfer-*/alcove),
+    "cutoutDepthCm": number (solo si l-*/chamfer-*/alcove),
+    "customPolygonCm": [{"xCm": number, "zCm": number}] (solo si shapeType === "custom"),
+    "wallColors": { "north": "#hex", "south": "#hex", "west": "#hex", "east": "#hex" },
+    "floorTone": "oak-natural" | "oak-light" | "ash-grey",
+    "baseboardStyle": "white" | "oak" | "none"
+  },
+  "architecture": [
+    {
+      "name": "string",
+      "kind": "window" | "french-window" | "door" | "radiator" | "column" | "round-column" | "partition" | "outlet",
+      "wall": "north" | "south" | "west" | "east" (solo elementos de pared),
+      "widthCm": number,
+      "depthCm": number,
+      "heightCm": number,
+      "offsetXCm": number (solo pared),
+      "centerYCm": number (solo pared),
+      "xCm": number (solo suelo: column/round-column/partition),
+      "zCm": number (solo suelo),
+      "rotationDeg": number (solo suelo),
+      "colorHex": "#hex"
+    }
+  ],
+  "furniture": [
+    {
+      "name": "string",
+      "category": "sofa" | "table" | "sideboard" | "bookshelf" | "bed" | "chair" | "lamp" | "plant" | "rug",
+      "widthCm": number,
+      "depthCm": number,
+      "heightCm": number,
+      "xCm": number,
+      "zCm": number,
+      "rotationDeg": number,
+      "colorHex": "#hex"
+    }
+  ]
+}`;
+
+    const fileListSummary = files
+      .map((f, idx) => `${idx + 1}. ${f.name} (${f.mimeType})`)
+      .join("\n");
+    const promptLines = [
+      `Archivos adjuntos (${files.length}):\n${fileListSummary}`,
+      preferredName ? `Nombre deseado por el usuario: ${preferredName}` : "",
+      userNotes ? `Indicaciones y medidas aportadas por el usuario: ${userNotes}` : "",
+      includeFurniture
+        ? "Extrae la geometría, arquitectura y muebles visibles."
+        : "Extrae solo la geometría y arquitectura (deja furniture vacío).",
+    ].filter(Boolean);
+
+    const multimodalInput: Array<
+      | { type: "image"; mime_type: string; data: string }
+      | { type: "document"; mime_type: string; data: string }
+      | { type: "text"; text: string }
+    > = [
+      ...files.map((f) =>
+        f.mimeType === "application/pdf"
+          ? ({
+              type: "document",
+              mime_type: "application/pdf",
+              data: f.data,
+            } as const)
+          : ({
+              type: "image",
+              mime_type: f.mimeType,
+              data: f.data,
+            } as const),
+      ),
+      {
+        type: "text",
+        text: promptLines.join("\n\n"),
+      },
+    ];
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+
+      const interaction = await runGeminiInteractionWithRetry(ai, {
+        model: "gemini-helium",
+        input: multimodalInput as Parameters<
+          GoogleGenAI["interactions"]["create"]
+        >[0]["input"],
+        system_instruction: systemInstruction,
+        generation_config: { thinking_level: "medium" },
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+        },
+        store: false,
+      });
+
+      const rawText =
+        "output_text" in interaction &&
+        typeof interaction.output_text === "string"
+          ? interaction.output_text.trim()
+          : "";
+      const parsed = rawText ? extractJsonObjectFromText(rawText) : null;
+
+      if (!parsed) {
+        res.status(502).json({
+          error:
+            "No se pudo interpretar el plano o las fotos. Prueba con una imagen más nítida o añade una nota con las medidas.",
+        });
+        return;
+      }
+
+      const result = sanitizeExtractedRoomPayload(parsed, {
+        preferredName,
+        includeFurniture,
+      });
+
+      res.json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const status =
+        typeof (error as { status?: unknown })?.status === "number"
+          ? (error as { status: number }).status
+          : 0;
+      console.error(`Error en /api/ai/room-from-media: ${msg}`);
+
+      if (status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+        res.status(429).json({
+          error:
+            "Límite temporal de cuota de la IA alcanzado. Espera unos segundos e inténtalo de nuevo.",
+        });
+        return;
+      }
+      if (status === 401 || status === 403 || msg.includes("API_KEY_INVALID")) {
+        res.status(503).json({
+          error:
+            "La clave GEMINI_API_KEY configurada en el servidor no es válida o no tiene permisos.",
+        });
+        return;
+      }
+
+      res.status(502).json({
+        error:
+          "No se pudieron analizar los archivos en este momento. Inténtalo de nuevo.",
       });
     }
   });

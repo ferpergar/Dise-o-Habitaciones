@@ -13,8 +13,10 @@ import {
   getRoomWallOptions,
   getRoomWallSegments,
   getWallMountAnchor,
+  getWallOpeningMetrics,
   isPointInPolygonCm,
   resolveWallSegmentIndex,
+  WALL_THICKNESS_M,
   type RoomWallSegment,
 } from "./roomGeometry";
 
@@ -1461,3 +1463,173 @@ export function findOptimalWallMountPlacement(
 
   return null;
 }
+
+export interface DoorSwingZone {
+  doorId: string;
+  /** Center of door opening on the interior wall plane (cm) */
+  centerXCm: number;
+  centerZCm: number;
+  /** Hinge pivot point on the interior wall plane (cm) */
+  hingeXCm: number;
+  hingeZCm: number;
+  /** Unit vector along wall from hinge to latch */
+  uX: number;
+  uZ: number;
+  /** Unit vector straight inward into the room */
+  vX: number;
+  vZ: number;
+  /** Physical door leaf swing radius in cm */
+  radiusCm: number;
+  /** Wall rotation around Y axis matching buildArchitectureGroup */
+  rotY: number;
+}
+
+/**
+ * Computes the exact 90-degree inward opening sweep of a room door on the floor plane.
+ * Hinge matches buildArchitectureGroup (left jamb in local wall space, handle on right).
+ */
+export function getDoorSwingZone(
+  el: ArchitecturalElement,
+  room: RoomConfig,
+  overrideOffsetXCm?: number,
+): DoorSwingZone | null {
+  if (el.placement !== "wall" || el.kind !== "door") return null;
+
+  const effectiveEl =
+    typeof overrideOffsetXCm === "number"
+      ? { ...el, offsetXCm: overrideOffsetXCm }
+      : el;
+  const opening = getWallOpeningMetrics(effectiveEl, room, WALL_THICKNESS_M);
+  const segIndex =
+    opening?.segmentIndex ??
+    resolveWallSegmentIndex(room, effectiveEl.wall ?? "north", effectiveEl.wallIndex);
+  const anchor = getWallMountAnchor(room, effectiveEl.wall ?? "north", segIndex);
+
+  const widthCm = opening ? opening.widthM * 100 : effectiveEl.widthCm;
+  const offsetXCm = opening ? opening.offsetXCm : effectiveEl.offsetXCm;
+  const jambCm = 3.4;
+  const radiusCm = Math.max(36, widthCm - jambCm * 2);
+
+  const centerXCm = anchor.anchorXCm + anchor.rightX * offsetXCm;
+  const centerZCm = anchor.anchorZCm + anchor.rightZ * offsetXCm;
+  const hingeXCm = centerXCm - anchor.rightX * (radiusCm * 0.5);
+  const hingeZCm = centerZCm - anchor.rightZ * (radiusCm * 0.5);
+
+  return {
+    doorId: el.id,
+    centerXCm,
+    centerZCm,
+    hingeXCm,
+    hingeZCm,
+    uX: anchor.rightX,
+    uZ: anchor.rightZ,
+    vX: anchor.inwardX,
+    vZ: anchor.inwardZ,
+    radiusCm,
+    rotY: anchor.rotY,
+  };
+}
+
+interface SwingPt {
+  a: number;
+  b: number;
+}
+
+function clipConvexPolyHalfPlane(
+  poly: SwingPt[],
+  isInside: (p: SwingPt) => boolean,
+  intersect: (p1: SwingPt, p2: SwingPt) => SwingPt,
+): SwingPt[] {
+  if (poly.length === 0) return [];
+  const out: SwingPt[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const curr = poly[i];
+    const prev = poly[(i + poly.length - 1) % poly.length];
+    const currIn = isInside(curr);
+    const prevIn = isInside(prev);
+    if (currIn) {
+      if (!prevIn) out.push(intersect(prev, curr));
+      out.push(curr);
+    } else if (prevIn) {
+      out.push(intersect(prev, curr));
+    }
+  }
+  return out;
+}
+
+/**
+ * Exact intersection test between an oriented furniture box and a door's 90-degree
+ * quarter-circle opening sector on the floor plane.
+ */
+export function obbIntersectsDoorSwing(
+  box: OrientedBox2D,
+  swing: DoorSwingZone,
+  toleranceCm = 1.0,
+): boolean {
+  const effR = Math.max(10, swing.radiusCm - toleranceCm);
+  const eps = 0.5;
+
+  // Fast bounding-circle rejection
+  const boxRad = Math.hypot(box.widthCm * 0.5, box.depthCm * 0.5);
+  const dCenterSq =
+    (box.xCm - swing.hingeXCm) ** 2 + (box.zCm - swing.hingeZCm) ** 2;
+  if (dCenterSq > (effR + boxRad) ** 2) {
+    return false;
+  }
+
+  // Transform OBB corners into door hinge frame (u = along wall, v = inward)
+  const corners = getObbCorners(box, 0);
+  let poly: SwingPt[] = corners.map((c) => {
+    const dx = c.x - swing.hingeXCm;
+    const dz = c.z - swing.hingeZCm;
+    return {
+      a: dx * swing.uX + dz * swing.uZ,
+      b: dx * swing.vX + dz * swing.vZ,
+    };
+  });
+
+  // Clip against first quadrant { a >= eps, b >= eps }
+  poly = clipConvexPolyHalfPlane(
+    poly,
+    (p) => p.a >= eps,
+    (p1, p2) => {
+      const t = (eps - p1.a) / (p2.a - p1.a || 1e-9);
+      return { a: eps, b: p1.b + t * (p2.b - p1.b) };
+    },
+  );
+  poly = clipConvexPolyHalfPlane(
+    poly,
+    (p) => p.b >= eps,
+    (p1, p2) => {
+      const t = (eps - p1.b) / (p2.b - p1.b || 1e-9);
+      return { a: p1.a + t * (p2.a - p1.a), b: eps };
+    },
+  );
+
+  if (poly.length < 3) return false;
+
+  // Check if (eps, eps) is inside the clipped polygon
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const pi = poly[i];
+    const pj = poly[j];
+    const intersect =
+      pi.b > eps !== pj.b > eps &&
+      eps < ((pj.a - pi.a) * (eps - pi.b)) / (pj.b - pi.b + 1e-9) + pi.a;
+    if (intersect) inside = !inside;
+  }
+  if (inside) return true;
+
+  // Check if any edge of the clipped polygon comes within effR of the hinge (0, 0)
+  const rSq = effR * effR;
+  for (let i = 0; i < poly.length; i++) {
+    const p1 = poly[i];
+    const p2 = poly[(i + 1) % poly.length];
+    if (pointToSegmentDistanceSq(0, 0, p1.a, p1.b, p2.a, p2.b) < rSq) {
+      return true;
+    }
+  }
+
+  return false;
+}
+

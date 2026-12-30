@@ -279,3 +279,14 @@ export interface AiChatResponse {
   usedWebSearch?: boolean;
 }
 
+export interface ExtractedRoomResult {
+  name: string;
+  confidence: "high" | "medium" | "low";
+  sourceType: "floorplan" | "photos" | "mixed";
+  notes: string;
+  room: RoomConfig;
+  architecture: ArchitecturalElement[];
+  furniture: FurnitureItem[];
+}
+
+

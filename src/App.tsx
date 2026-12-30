@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronUp,
   Crosshair,
+  FileImage,
   Frame,
   Plus,
   RotateCw,
@@ -32,6 +33,7 @@ import {
   roundCmValue,
 } from "./components/DecimalCmInput";
 import { RoomDimensionsPanel } from "./components/RoomDimensionsPanel";
+import { RoomFromMediaModal } from "./components/RoomFromMediaModal";
 import {
   StudioViewport,
   type SelectableEntity,
@@ -40,6 +42,7 @@ import { WallDesignerPanel } from "./components/WallDesignerPanel";
 import {
   clampOrientedBoxToRoomCm,
   findOptimalFloorArchPlacement,
+  findOptimalFurniturePlacement,
   findOptimalFurniturePlacementWithRelocations,
   findOptimalWallMountPlacement,
   getFloorArchObstacles,
@@ -82,6 +85,7 @@ import type {
   AiRoomAction,
   ArchitecturalElement,
   CameraPreset,
+  ExtractedRoomResult,
   FrameFinish,
   FurnitureItem,
   IkeaSearchItem,
@@ -201,6 +205,7 @@ export default function App() {
     useState<SelectableEntity | null>(null);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
+  const [mediaImportOpen, setMediaImportOpen] = useState(false);
   const [arCameraStreaming, setArCameraStreaming] = useState(false);
   const [roomPanelMode, setRoomPanelMode] = useState<
     "none" | "create" | "settings" | "architecture"
@@ -507,6 +512,108 @@ export default function App() {
     }));
     setSelectedEntity(null);
     setNewRoomName("");
+    setRoomPanelMode("none");
+    setCameraPreset("perspective");
+  };
+
+  const handleApplyExtractedRoom = (
+    extracted: ExtractedRoomResult,
+    mode: "create" | "replace",
+  ) => {
+    const targetRoomId = mode === "create" ? makeId("room") : activeRoom.id;
+    const roomConfig: RoomConfig = {
+      ...extracted.room,
+      wallColors: { ...extracted.room.wallColors },
+      customPolygonCm: extracted.room.customPolygonCm
+        ? extracted.room.customPolygonCm.map((p) => ({ ...p }))
+        : undefined,
+    };
+
+    // Clamp all extracted architectural elements strictly inside wall/floor bounds
+    const safeArchitecture: ArchitecturalElement[] = [];
+    for (let i = 0; i < extracted.architecture.length; i++) {
+      const raw = extracted.architecture[i];
+      const normalized: ArchitecturalElement = {
+        ...raw,
+        id: `${targetRoomId}-a-${i + 1}`,
+      };
+      safeArchitecture.push(
+        clampArchitectureItemToRoom(normalized, roomConfig, safeArchitecture),
+      );
+    }
+
+    // Place extracted furniture cleanly without overlapping walls, columns, or each other
+    const sortedFurniture = [...extracted.furniture].sort(
+      (a, b) =>
+        getFurniturePlacementPriority(a.category) -
+        getFurniturePlacementPriority(b.category),
+    );
+    const safeFurniture: FurnitureItem[] = [];
+    for (let i = 0; i < sortedFurniture.length; i++) {
+      const raw = sortedFurniture[i];
+      const solved = findOptimalFurniturePlacement(
+        roomConfig,
+        {
+          name: raw.name,
+          category: raw.category,
+          widthCm: raw.widthCm,
+          depthCm: raw.depthCm,
+          heightCm: raw.heightCm,
+          preferredXCm: raw.xCm,
+          preferredZCm: raw.zCm,
+          preferredRotationDeg: raw.rotationDeg,
+        },
+        safeFurniture,
+        safeArchitecture,
+      );
+      if (solved) {
+        safeFurniture.push({
+          ...raw,
+          id: `${targetRoomId}-f-${i + 1}`,
+          xCm: roundCmValue(solved.xCm),
+          zCm: roundCmValue(solved.zCm),
+          widthCm: roundCmValue(solved.widthCm),
+          depthCm: roundCmValue(solved.depthCm),
+          rotationDeg: solved.rotationDeg,
+        });
+      } else {
+        safeFurniture.push(
+          clampFurnitureItemToRoom(
+            { ...raw, id: `${targetRoomId}-f-${i + 1}` },
+            roomConfig,
+            safeArchitecture,
+          ),
+        );
+      }
+    }
+
+    const finalName = extracted.name.trim() || "Habitación importada";
+
+    if (mode === "create") {
+      const created: RoomProject = {
+        id: targetRoomId,
+        name: finalName,
+        room: roomConfig,
+        furniture: safeFurniture,
+        frames: [],
+        architecture: safeArchitecture,
+      };
+      setWorkspace((prev) => ({
+        activeRoomId: created.id,
+        rooms: [...prev.rooms, created],
+      }));
+    } else {
+      updateActiveRoomProject((r) => ({
+        ...r,
+        name: finalName,
+        room: roomConfig,
+        furniture: safeFurniture,
+        frames: [],
+        architecture: safeArchitecture,
+      }));
+    }
+
+    setSelectedEntity(null);
     setRoomPanelMode("none");
     setCameraPreset("perspective");
   };
@@ -2286,6 +2393,19 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setRoomPanelMode("none");
+                    setMediaImportOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 md:px-2 py-1.5 md:py-0.5 text-xs border whitespace-nowrap shrink-0 cursor-pointer bg-white text-[#8d5211] border-[#d6c2a5] hover:border-[#b45309] hover:bg-[#fdf8f0]"
+                  title="Crear una habitación automáticamente a partir de fotos o planos PDF/JPG"
+                >
+                  <FileImage className="w-3 h-3" />
+                  Desde foto / plano
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedEntity((prev) =>
                       prev?.type === "architecture" ? prev : null,
                     );
@@ -2853,6 +2973,13 @@ export default function App() {
         onDeleteFrame={handleDeleteBudgetFrame}
         onExportJson={handleExportJson}
         onResetProject={handleResetProject}
+      />
+
+      <RoomFromMediaModal
+        open={mediaImportOpen}
+        onClose={() => setMediaImportOpen(false)}
+        activeRoomName={activeRoom.name}
+        onApplyExtractedRoom={handleApplyExtractedRoom}
       />
     </div>
   );
